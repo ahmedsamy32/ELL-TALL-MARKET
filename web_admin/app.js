@@ -17,6 +17,7 @@ let modalEditGalleryUrls = [];
 
 // On DOM Ready
 document.addEventListener("DOMContentLoaded", async () => {
+  window.AdminDashboard?.init(supabaseClient);
   initTabs();
   initFormListeners();
   initPosScanner();
@@ -223,6 +224,8 @@ function showAppUI() {
   if (loginSection) loginSection.classList.add("hidden");
   if (mainNavbar) mainNavbar.classList.remove("hidden");
   if (mainContainer) mainContainer.classList.remove("hidden");
+  window.AdminDashboard?.setSession(currentUser?.id);
+  window.AdminDashboard?.show(document.querySelector(".tab-content.active")?.id);
   if (document.getElementById("posTab")?.classList.contains("active")) {
     renderPosReceipt();
     loadPosHistory();
@@ -231,6 +234,8 @@ function showAppUI() {
 
 function showLoginUI() {
   resetPosSession();
+  setAdminSidebar(false);
+  window.AdminDashboard?.setSession(null);
   const loginSection = document.getElementById("loginSection");
   const mainNavbar = document.getElementById("mainNavbar");
   const mainContainer = document.getElementById("mainContainer");
@@ -341,27 +346,63 @@ function closeImageModal() {
   if (img) img.src = "";
 }
 
+function setAdminSidebar(open, restoreFocus = false) {
+  const shell = document.getElementById("mainNavbar");
+  const toggle = document.getElementById("adminSidebarToggle");
+  if (!toggle) return;
+  const wasOpen = shell.classList.contains("sidebar-open");
+  shell.classList.toggle("sidebar-open", open);
+  toggle.setAttribute("aria-expanded", String(open));
+  const content = document.getElementById("mainContainer");
+  content.inert = open;
+  if (open) document.getElementById("adminSidebarClose").focus();
+  else if (restoreFocus && wasOpen) toggle.focus();
+}
+
 function initTabs() {
-  const tabs = document.querySelectorAll(".nav-tab");
-  tabs.forEach(tab => {
-    tab.addEventListener("click", () => {
-      tabs.forEach(t => t.classList.remove("active"));
-      document.querySelectorAll(".tab-content").forEach(c => c.classList.remove("active"));
-
-      tab.classList.add("active");
-      const targetId = tab.getAttribute("data-tab");
-      document.getElementById(targetId).classList.add("active");
-
-      if (targetId === "posTab") {
-        renderPosReceipt();
-        loadPosHistory();
-        const scannerInput = document.getElementById("posBarcodeScanner");
-        if (scannerInput) scannerInput.focus();
-      } else if (targetId === "fbnLabelsTab") {
-        loadFbnItems();
-      }
-    });
+  const toggle = document.getElementById("adminSidebarToggle");
+  toggle?.addEventListener("click", () => setAdminSidebar(toggle.getAttribute("aria-expanded") !== "true", true));
+  for (const id of ["adminSidebarClose", "adminSidebarBackdrop"]) {
+    document.getElementById(id)?.addEventListener("click", () => setAdminSidebar(false, true));
+  }
+  window.matchMedia?.("(max-width: 900px)").addEventListener("change", () => setAdminSidebar(false));
+  document.addEventListener("keydown", event => {
+    if (event.key === "Escape") setAdminSidebar(false, true);
   });
+
+  for (const tab of document.querySelectorAll(".nav-tab")) {
+    tab.addEventListener("click", () => selectAdminTab(tab));
+  }
+}
+
+function selectAdminTab(tab) {
+  const target = document.getElementById(tab?.dataset.tab);
+  if (!target) return;
+  const drawerWasOpen = document.getElementById("mainNavbar").classList.contains("sidebar-open");
+
+  for (const button of document.querySelectorAll(".nav-tab")) {
+    button.classList.toggle("active", button === tab);
+    if (button === tab) button.setAttribute("aria-current", "page");
+    else button.removeAttribute("aria-current");
+  }
+  for (const panel of document.querySelectorAll(".tab-content")) {
+    panel.classList.toggle("active", panel === target);
+  }
+
+  setAdminSidebar(false);
+  if (target.id === "adminFeatureTab") {
+    document.getElementById("adminFeatureTitle").textContent = tab.querySelector("span").textContent;
+  }
+  window.AdminDashboard?.show(target.id);
+
+  if (target.id === "posTab") {
+    renderPosReceipt();
+    loadPosHistory();
+    document.getElementById("posBarcodeScanner")?.focus();
+  } else {
+    if (target.id === "fbnLabelsTab") loadFbnItems();
+    if (drawerWasOpen) document.getElementById("mainContainer").focus();
+  }
 }
 
 // Load Categories from Supabase (Optimized Single DOM Insert)
@@ -1167,13 +1208,7 @@ function startEditModeInTab(productId) {
   const p = productsList.find(item => item.id === productId);
   if (!p) return;
 
-  // Switch to addProductTab
-  document.querySelectorAll(".nav-tab").forEach(t => t.classList.remove("active"));
-  document.querySelectorAll(".tab-content").forEach(c => c.classList.remove("active"));
-  const tabBtn = document.querySelector('[data-tab="addProductTab"]');
-  if (tabBtn) tabBtn.classList.add("active");
-  const tabContent = document.getElementById("addProductTab");
-  if (tabContent) tabContent.classList.add("active");
+  selectAdminTab(document.querySelector('[data-tab="addProductTab"]'));
 
   populateProductForm(p, "product");
   window.scrollTo({ top: 0, behavior: "smooth" });
@@ -2012,14 +2047,7 @@ async function posQuickLinkAndAdd(barcode) {
 
 function posGoToAddProduct(barcode) {
   closePosUnregisteredModal();
-  const tabs = document.querySelectorAll(".nav-tab");
-  tabs.forEach(t => t.classList.remove("active"));
-  document.querySelectorAll(".tab-content").forEach(c => c.classList.remove("active"));
-
-  const addTabBtn = document.querySelector('[data-tab="addProductTab"]');
-  if (addTabBtn) addTabBtn.classList.add("active");
-  const addTab = document.getElementById("addProductTab");
-  if (addTab) addTab.classList.add("active");
+  selectAdminTab(document.querySelector('[data-tab="addProductTab"]'));
 
   const barcodeInput = document.getElementById("productBarcode");
   if (barcodeInput) {

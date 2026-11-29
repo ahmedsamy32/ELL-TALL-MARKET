@@ -76,47 +76,189 @@
     </div>
   </div>
 
-  <nav class="navbar hidden" id="mainNavbar">
-    <div class="brand">
-      <img src="logo.png" alt="سوق التل" class="brand-logo-img">
-      <span>سوق التل | مستودع التوريد والكاشير</span>
+  <div class="admin-navigation hidden" id="mainNavbar">
+    <div class="sidebar-mobile-bar">
+      <button type="button" class="sidebar-toggle" id="adminSidebarToggle" aria-controls="adminSidebarPanel" aria-expanded="false" aria-label="فتح القائمة">
+        <span class="sidebar-menu-icon" aria-hidden="true"></span>
+      </button>
+      <span>سوق التل</span>
     </div>
-
-    <div class="nav-tabs">
-      <button class="nav-tab active" data-tab="addProductTab">
-        <i class="fa-solid fa-barcode"></i>
-        <span>إدخال السلع والتوريد</span>
-      </button>
-      <button class="nav-tab" data-tab="posTab">
-        <i class="fa-solid fa-cash-register"></i>
-        <span>نظام الكاشير (POS)</span>
-      </button>
-      <button class="nav-tab" data-tab="inventoryTab">
-        <i class="fa-solid fa-warehouse"></i>
-        <span>جرد المخزون</span>
-      </button>
-      <button class="nav-tab" data-tab="fbnLabelsTab">
-        <i class="fa-solid fa-tags"></i>
-        <span>ملصقات التتبع (FBN)</span>
-      </button>
-    </div>
-    <div class="user-nav">
-      <div class="user-badge" title="المستخدم الحالي">
-        <i class="fa-solid fa-user" aria-hidden="true"></i>
-        <span id="navUserRole">أدمن</span>
+    <button type="button" class="sidebar-backdrop" id="adminSidebarBackdrop" tabindex="-1" aria-label="إغلاق القائمة"></button>
+    <div class="sidebar-panel" id="adminSidebarPanel">
+      <div class="sidebar-brand">
+        <img src="logo.png" alt="" class="sidebar-logo">
+        <span>سوق التل <small>إدارة المتجر</small></span>
+        <button type="button" class="sidebar-toggle sidebar-close" id="adminSidebarClose" aria-label="إغلاق القائمة">
+          <span aria-hidden="true">×</span>
+        </button>
       </div>
-      <button type="button" class="btn btn-logout" onclick="handleLogout()" title="تسجيل الخروج">
-        <i class="fa-solid fa-arrow-right-from-bracket"></i>
-        <span>خروج</span>
-      </button>
+      <nav class="sidebar-links" aria-label="أقسام الإدارة">
+        <section class="sidebar-group" aria-label="القيادة والتحليلات">
+          <h2>القيادة والتحليلات</h2>
+          <button type="button" class="nav-tab active" data-tab="dashboardTab" aria-current="page">
+            <i class="fa-solid fa-gauge-high" aria-hidden="true"></i><span>لوحة التحكم الرئيسية</span>
+          </button>
+          <button type="button" class="nav-tab" data-tab="analyticsTab">
+            <i class="fa-solid fa-chart-line" aria-hidden="true"></i><span>التحليلات والتقارير</span>
+          </button>
+        </section>
+        <section class="sidebar-group" aria-label="المستودع والكاشير">
+          <h2>المستودع والكاشير</h2>
+          <button type="button" class="nav-tab" data-tab="addProductTab">
+            <i class="fa-solid fa-barcode" aria-hidden="true"></i><span>إدخال السلع والتوريد</span>
+          </button>
+          <button type="button" class="nav-tab" data-tab="posTab">
+            <i class="fa-solid fa-cash-register" aria-hidden="true"></i><span>نظام الكاشير (POS)</span>
+          </button>
+          <button type="button" class="nav-tab" data-tab="inventoryTab">
+            <i class="fa-solid fa-warehouse" aria-hidden="true"></i><span>جرد المخزون</span>
+          </button>
+          <button type="button" class="nav-tab" data-tab="fbnLabelsTab">
+            <i class="fa-solid fa-tags" aria-hidden="true"></i><span>ملصقات التتبع (FBN)</span>
+          </button>
+        </section>
+        <section class="sidebar-group" aria-label="الطلبات والتوصيل">
+          <h2>الطلبات والتوصيل</h2>
+          <button type="button" class="nav-tab" data-tab="adminFeatureTab">
+            <i class="fa-solid fa-clipboard-list" aria-hidden="true"></i><span>إدارة الطلبات</span>
+          </button>
+          <button type="button" class="nav-tab" data-tab="adminFeatureTab">
+            <i class="fa-solid fa-truck-fast" aria-hidden="true"></i><span>شركات التوصيل</span>
+          </button>
+          <button type="button" class="nav-tab" data-tab="adminFeatureTab">
+            <i class="fa-solid fa-clipboard-check" aria-hidden="true"></i><span>تقارير الكباتن</span>
+          </button>
+          <button type="button" class="nav-tab" data-tab="adminFeatureTab">
+            <i class="fa-solid fa-map-location-dot" aria-hidden="true"></i><span>تسعير مناطق التوصيل</span>
+          </button>
+        </section>
+        <section class="sidebar-group" aria-label="المتاجر والكتالوج والمالية">
+          <h2>المتاجر والكتالوج والمالية</h2>
+          <button type="button" class="nav-tab" data-tab="adminFeatureTab">
+            <i class="fa-solid fa-box-open" aria-hidden="true"></i><span>مراجعة منتجات التطبيق</span>
+          </button>
+          <button type="button" class="nav-tab" data-tab="adminFeatureTab">
+            <i class="fa-solid fa-layer-group" aria-hidden="true"></i><span>إدارة الأقسام</span>
+          </button>
+          <button type="button" class="nav-tab" data-tab="adminFeatureTab">
+            <i class="fa-solid fa-users" aria-hidden="true"></i><span>المستخدمين والتجار</span>
+          </button>
+          <button type="button" class="nav-tab" data-tab="adminFeatureTab">
+            <i class="fa-solid fa-wallet" aria-hidden="true"></i><span>شحن محافظ المتاجر</span>
+          </button>
+          <button type="button" class="nav-tab" data-tab="adminFeatureTab">
+            <i class="fa-solid fa-id-card" aria-hidden="true"></i><span>باقات الاشتراك</span>
+          </button>
+        </section>
+        <section class="sidebar-group" aria-label="التسويق وإعدادات التطبيق">
+          <h2>التسويق وإعدادات التطبيق</h2>
+          <button type="button" class="nav-tab" data-tab="adminFeatureTab">
+            <i class="fa-solid fa-images" aria-hidden="true"></i><span>البانرات الإعلانية</span>
+          </button>
+          <button type="button" class="nav-tab" data-tab="adminFeatureTab">
+            <i class="fa-solid fa-ticket" aria-hidden="true"></i><span>الكوبونات</span>
+          </button>
+          <button type="button" class="nav-tab" data-tab="adminFeatureTab">
+            <i class="fa-solid fa-pen-ruler" aria-hidden="true"></i><span>منشئ الواجهة الديناميكية</span>
+          </button>
+          <button type="button" class="nav-tab" data-tab="adminFeatureTab">
+            <i class="fa-solid fa-gear" aria-hidden="true"></i><span>إعدادات التطبيق</span>
+          </button>
+          <button type="button" class="nav-tab" data-tab="adminFeatureTab">
+            <i class="fa-solid fa-mobile-screen" aria-hidden="true"></i><span>تحديثات التطبيق</span>
+          </button>
+        </section>
+      </nav>
+      <div class="user-nav sidebar-account">
+        <div class="user-badge" title="المستخدم الحالي">
+          <i class="fa-solid fa-user" aria-hidden="true"></i>
+          <span id="navUserRole">أدمن</span>
+        </div>
+        <button type="button" class="btn btn-logout" onclick="handleLogout()" title="تسجيل الخروج">
+          <i class="fa-solid fa-arrow-right-from-bracket" aria-hidden="true"></i><span>خروج</span>
+        </button>
+      </div>
     </div>
-  </nav>
+  </div>
 
   <!-- Main Container -->
-  <div class="main-container hidden" id="mainContainer">
+  <div class="main-container hidden" id="mainContainer" tabindex="-1">
+
+    <section id="dashboardTab" class="tab-content active dashboard-view" aria-labelledby="dashboardTitle">
+      <header class="dashboard-heading">
+        <h1 id="dashboardTitle">لوحة التحكم الرئيسية</h1>
+        <button type="button" class="btn btn-outline btn-sm" id="refreshDashboard"><i class="fa-solid fa-rotate" aria-hidden="true"></i> تحديث البيانات</button>
+      </header>
+      <div class="dashboard-periods" role="group" aria-label="الفترة الزمنية">
+        <button type="button" data-dashboard-period="all" aria-pressed="true">الكل</button>
+        <button type="button" data-dashboard-period="today" aria-pressed="false">اليوم</button>
+        <button type="button" data-dashboard-period="week" aria-pressed="false">الأسبوع</button>
+        <button type="button" data-dashboard-period="month" aria-pressed="false">الشهر</button>
+        <button type="button" data-dashboard-period="year" aria-pressed="false">السنة</button>
+      </div>
+      <p id="dashboardStatus" class="dashboard-status" role="status"></p>
+      <div id="dashboardContent" hidden>
+        <div id="dashboardStats" class="dashboard-stats"></div>
+        <div class="dashboard-grid">
+          <section class="card dashboard-card">
+            <h2><i class="fa-solid fa-chart-column" aria-hidden="true"></i> حالة الطلبات</h2>
+            <div id="dashboardOrderStatus"></div>
+          </section>
+          <section class="card dashboard-card">
+            <h2><i class="fa-solid fa-chart-pie" aria-hidden="true"></i> توزيع المستخدمين</h2>
+            <div id="dashboardUserRoles"></div>
+          </section>
+          <section class="card dashboard-card">
+            <h2><i class="fa-solid fa-clock-rotate-left" aria-hidden="true"></i> آخر الطلبات</h2>
+            <div id="dashboardRecentOrders"></div>
+          </section>
+          <section class="card dashboard-card">
+            <h2><i class="fa-solid fa-users" aria-hidden="true"></i> آخر المستخدمين</h2>
+            <div id="dashboardRecentUsers"></div>
+          </section>
+        </div>
+      </div>
+    </section>
+
+    <section id="analyticsTab" class="tab-content dashboard-view" aria-labelledby="analyticsTitle">
+      <header class="dashboard-heading">
+        <h1 id="analyticsTitle">التحليلات والتقارير</h1>
+        <div class="table-actions">
+          <button type="button" class="btn btn-outline btn-sm" id="refreshAnalytics"><i class="fa-solid fa-rotate" aria-hidden="true"></i> تحديث البيانات</button>
+          <button type="button" class="btn btn-primary btn-sm" id="exportAnalytics" disabled><i class="fa-solid fa-download" aria-hidden="true"></i> تصدير CSV</button>
+        </div>
+      </header>
+      <p id="analyticsStatus" class="dashboard-status" role="status"></p>
+      <div id="analyticsContent" hidden>
+        <div id="analyticsStats" class="dashboard-stats"></div>
+        <div class="dashboard-grid analytics-grid">
+          <section class="card dashboard-card">
+            <h2><i class="fa-solid fa-chart-line" aria-hidden="true"></i> المبيعات الشهرية</h2>
+            <p class="dashboard-caption">مبيعات الطلبات المسلّمة خلال آخر 12 شهرًا</p>
+            <div id="analyticsMonthlySales"></div>
+          </section>
+          <section class="card dashboard-card">
+            <h2><i class="fa-solid fa-chart-pie" aria-hidden="true"></i> توزيع المنتجات حسب الفئة</h2>
+            <p class="dashboard-caption">أعلى خمس فئات بحسب عدد المنتجات</p>
+            <div id="analyticsCategories"></div>
+          </section>
+          <section class="card dashboard-card">
+            <h2><i class="fa-solid fa-clock-rotate-left" aria-hidden="true"></i> آخر الطلبات</h2>
+            <div id="analyticsRecentOrders"></div>
+          </section>
+        </div>
+      </div>
+    </section>
+
+    <section id="adminFeatureTab" class="tab-content dashboard-view" aria-labelledby="adminFeatureTitle">
+      <header class="dashboard-heading"><h1 id="adminFeatureTitle"></h1></header>
+      <div class="card dashboard-card">
+        <p>يمكن إدارة هذا القسم من لوحة الإدارة في تطبيق سوق التل.</p>
+      </div>
+    </section>
 
     <!-- TAB 1: Add/Edit Product & Supplier Data -->
-    <div id="addProductTab" class="tab-content active">
+    <div id="addProductTab" class="tab-content">
       <div class="card">
         <!-- Edit Mode Banner -->
         <div id="editModeBanner" class="edit-banner hidden">
@@ -1185,5 +1327,6 @@
 
   <!-- App JavaScript -->
   <script src="app.js"></script>
+  <script src="js/admin-dashboard.js"></script>
 </body>
 </html>
