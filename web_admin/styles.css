@@ -36,7 +36,7 @@
 }
 
 body {
-  background-color: var(--light);
+  background: #ffffff;
   color: var(--text);
   direction: rtl;
   min-height: 100vh;
@@ -99,10 +99,21 @@ body {
 }
 
 /* Container & Sections */
+.main-container,
+.main-content,
+.content-area,
+.tab-content {
+  background: #ffffff;
+}
+
+#mainContainer,
 .main-container {
-  max-width: 1400px;
-  margin: 2rem auto;
-  padding: 0 1.5rem;
+  flex: 1;
+  min-width: 0;
+  width: 100%;
+  max-width: 100%;
+  margin: 0;
+  padding: 20px 28px;
 }
 
 .tab-content {
@@ -114,6 +125,18 @@ body {
 }
 
 /* Administration shell */
+.admin-layout {
+  display: flex;
+}
+
+.admin-layout:has(#mainContainer:not(.hidden)) {
+  min-height: 100vh;
+}
+
+.admin-navigation {
+  flex: 0 0 var(--admin-sidebar-width);
+}
+
 .sidebar-panel {
   position: fixed;
   inset-block: 0;
@@ -230,16 +253,18 @@ body {
   display: none;
 }
 
-#mainContainer {
-  max-width: none;
-  margin-inline: var(--admin-sidebar-width) 0;
-  margin-block: 0;
-  padding: clamp(14px, 2.5vw, 32px);
+#mainContainer .tab-content > .card,
+#mainContainer .pos-grid > div > .card {
+  border: none;
+  box-shadow: none;
+  border-radius: 0;
+  margin: 0;
+  padding: 0;
+  background: transparent;
 }
 
-#mainContainer > .tab-content {
-  max-width: 1440px;
-  margin-inline: auto;
+#posTab .pos-grid {
+  margin-block-end: 1.5rem;
 }
 
 /* Dashboard and analytics */
@@ -310,11 +335,15 @@ body {
 
 .dashboard-grid {
   grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 24px;
 }
 
-.card.dashboard-card,
-.card.dashboard-stat {
+.dashboard-card,
+.dashboard-stat {
   min-width: 0;
+}
+
+.card.dashboard-stat {
   margin: 0;
   padding: 18px;
   border-radius: 14px;
@@ -512,11 +541,12 @@ body {
 }
 
 @media (max-width: 900px) {
-  #mainContainer {
-    margin-inline: 0;
+  .admin-layout {
+    flex-direction: column;
   }
 
   .admin-navigation {
+    flex: 0 0 auto;
     position: sticky;
     top: 0;
     z-index: 1001;
@@ -591,6 +621,11 @@ body {
 }
 
 @media (max-width: 440px) {
+  #mainContainer,
+  .main-container {
+    padding-inline: 14px;
+  }
+
   .dashboard-heading {
     flex-direction: column;
     align-items: flex-start;
@@ -600,7 +635,6 @@ body {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
-  .card.dashboard-card,
   .card.dashboard-stat {
     padding: 12px;
   }
