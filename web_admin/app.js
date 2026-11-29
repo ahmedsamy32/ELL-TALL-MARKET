@@ -18,6 +18,9 @@ let modalEditGalleryUrls = [];
 // On DOM Ready
 document.addEventListener("DOMContentLoaded", async () => {
   window.AdminDashboard?.init(supabaseClient);
+  window.AdminOrdersDelivery?.init(supabaseClient);
+  window.AdminCatalogFinance?.init(supabaseClient);
+  window.AdminMarketingSettings?.init(supabaseClient);
   initTabs();
   initFormListeners();
   initPosScanner();
@@ -104,12 +107,12 @@ async function handleUserSession(user) {
   try {
     const { data: profile } = await supabaseClient
       .from("profiles")
-      .select("id, full_name, email, role")
+      .select("id, full_name, email, role, is_active")
       .eq("id", user.id)
       .maybeSingle();
 
     // Verify role: strictly allow admin only
-    if (!profile || profile.role !== "admin") {
+    if (!profile || profile.role !== "admin" || profile.is_active === false) {
       await supabaseClient.auth.signOut();
       showLoginUI();
       showLoginAlert("عذراً، هذا الحساب ليس لديه صلاحية الدخول. اللوحة مخصصة لحساب المدير العام فقط (Admin)");
@@ -226,6 +229,12 @@ function showAppUI() {
   if (mainContainer) mainContainer.classList.remove("hidden");
   window.AdminDashboard?.setSession(currentUser?.id);
   window.AdminDashboard?.show(document.querySelector(".tab-content.active")?.id);
+  window.AdminOrdersDelivery?.setSession(currentUser?.id);
+  window.AdminOrdersDelivery?.show(document.querySelector(".tab-content.active")?.id);
+  window.AdminCatalogFinance?.setSession(currentUser?.id);
+  window.AdminCatalogFinance?.show(document.querySelector(".tab-content.active")?.id);
+  window.AdminMarketingSettings?.setSession(currentUser?.id);
+  window.AdminMarketingSettings?.show(document.querySelector(".tab-content.active")?.id);
   if (document.getElementById("posTab")?.classList.contains("active")) {
     renderPosReceipt();
     loadPosHistory();
@@ -236,6 +245,9 @@ function showLoginUI() {
   resetPosSession();
   setAdminSidebar(false);
   window.AdminDashboard?.setSession(null);
+  window.AdminOrdersDelivery?.setSession(null);
+  window.AdminCatalogFinance?.setSession(null);
+  window.AdminMarketingSettings?.setSession(null);
   const loginSection = document.getElementById("loginSection");
   const mainNavbar = document.getElementById("mainNavbar");
   const mainContainer = document.getElementById("mainContainer");
@@ -390,10 +402,10 @@ function selectAdminTab(tab) {
   }
 
   setAdminSidebar(false);
-  if (target.id === "adminFeatureTab") {
-    document.getElementById("adminFeatureTitle").textContent = tab.querySelector("span").textContent;
-  }
   window.AdminDashboard?.show(target.id);
+  window.AdminOrdersDelivery?.show(target.id);
+  window.AdminCatalogFinance?.show(target.id);
+  window.AdminMarketingSettings?.show(target.id);
 
   if (target.id === "posTab") {
     renderPosReceipt();
@@ -1195,6 +1207,7 @@ async function saveModalEdit() {
     closeEditModal();
     alert(`✅ تم تحديث بيانات السلعة والباركود والمواصفات بنجاح: "${name}"`);
     await loadInventory();
+    window.AdminCatalogFinance?.refreshProducts();
   } catch (err) {
     alert("❌ فشل تحديث السلعة: " + err.message);
   } finally {
