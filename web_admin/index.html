@@ -615,8 +615,13 @@
             <!-- Product Name -->
             <div class="form-group">
               <label for="productName"><i class="fa-solid fa-tag"></i> اسم السلعة/المنتج</label>
-              <input type="text" id="productName" placeholder="مثال: جبنة عبور لاند 500 جرام" required
-                     oninput="smartAutoFill(this.value, 'product')" onpaste="setTimeout(()=>smartAutoFill(this.value,'product'),50)">
+              <div class="input-with-action">
+                <input type="text" id="productName" placeholder="مثال: جبنة عبور لاند 500 جرام" required
+                       oninput="smartAutoFill(this.value, 'product')" onpaste="setTimeout(()=>smartAutoFill(this.value,'product'),50)">
+                <button type="button" class="btn btn-secondary btn-sm" id="productFetchImageByName" onclick="fetchProductImageByName('add')">
+                  <i class="fa-solid fa-wand-magic-sparkles"></i> <span>صورة بالاسم</span>
+                </button>
+              </div>
               <div id="autoFillHints" class="autofill-hints hidden"></div>
             </div>
 
@@ -1196,7 +1201,12 @@
           <!-- Product Name -->
           <div class="form-group full-width">
             <label for="modalEditName"><i class="fa-solid fa-tag"></i> اسم السلعة/المنتج</label>
-            <input type="text" id="modalEditName" placeholder="اسم السلعة…" required>
+            <div class="input-with-action">
+              <input type="text" id="modalEditName" placeholder="اسم السلعة…" required>
+              <button type="button" class="btn btn-secondary btn-sm" id="modalEditFetchImageByName" onclick="fetchProductImageByName('edit')">
+                <i class="fa-solid fa-wand-magic-sparkles"></i> <span>صورة بالاسم</span>
+              </button>
+            </div>
           </div>
 
           <!-- Category -->

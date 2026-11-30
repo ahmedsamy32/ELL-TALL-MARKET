@@ -2551,6 +2551,56 @@ async function requestGoogleProductLookup(payload, signal) {
   const data = await response.json();
   return data?.found === true ? data.product || null : null;
 }
+
+async function fetchProductImageByName(mode) {
+  const isEdit = mode === "edit";
+  const prefix = isEdit ? "modalEdit" : "product";
+  const button = document.getElementById(`${prefix}FetchImageByName`);
+  if (button.disabled) return;
+
+  const nameInput = document.getElementById(`${prefix}Name`);
+  const name = nameInput.value.trim();
+  if (!name) {
+    alert("اكتب اسم المنتج أولاً.");
+    nameInput.focus();
+    return;
+  }
+
+  const barcodeInput = document.getElementById(`${prefix}Barcode`);
+  const barcode = cleanBarcode(barcodeInput.value);
+  const searchName = /^97[89]/.test(barcode) ? `كتاب ${name}` : name;
+  const imageInput = document.getElementById(`${prefix}ImageUrl`);
+  const productIdInput = document.getElementById(isEdit ? "modalEditProductId" : "editingProductId");
+  const initialImage = imageInput.value;
+  const productId = productIdInput.value;
+  const isCurrentLookup = () => productIdInput.value === productId &&
+    nameInput.value.trim() === name && cleanBarcode(barcodeInput.value) === barcode &&
+    imageInput.value === initialImage;
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 15000);
+  button.disabled = true;
+  try {
+    const product = await requestGoogleProductLookup({ query: searchName }, controller.signal);
+    if (!isCurrentLookup()) return;
+
+    const imageUrl = typeof product?.image_url === "string" ? product.image_url.trim() : "";
+    if (!imageUrl) {
+      alert("لم نجد صورة بهذا الاسم.");
+      return;
+    }
+
+    imageInput.value = imageUrl;
+    updateImagePreview(imageInput.id, `${prefix}ImagePreview`, `${prefix}ImagePlaceholder`);
+  } catch (error) {
+    console.warn("Product image lookup failed:", error);
+    if (isCurrentLookup()) alert("تعذّر جلب صورة المنتج.");
+  } finally {
+    clearTimeout(timeout);
+    button.disabled = false;
+  }
+}
+
 function autoSelectProductCategory(categorySelect, { categoryHint, name, description }) {
   if (!categorySelect) return;
 
