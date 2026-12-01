@@ -605,7 +605,7 @@
                 <button type="button" class="btn btn-secondary" onclick="openCameraModal('productBarcode')" title="مسح الباركود بالكاميرا">
                   <i class="fa-solid fa-camera"></i> <span>الكاميرا</span>
                 </button>
-                <button type="button" class="btn btn-lookup" id="btnLookupMain" onclick="lookupBarcodeOnline('productBarcode')" title="جلب بيانات السلعة تلقائياً برقم الباركود">
+                <button type="button" class="btn btn-lookup" id="btnLookupMain" title="جلب بيانات السلعة تلقائياً برقم الباركود">
                   <i class="fa-solid fa-cloud-arrow-down"></i> <span>جلب البيانات</span>
                 </button>
               </div>
@@ -616,8 +616,7 @@
             <div class="form-group">
               <label for="productName"><i class="fa-solid fa-tag"></i> اسم السلعة/المنتج</label>
               <div class="input-with-action">
-                <input type="text" id="productName" placeholder="مثال: جبنة عبور لاند 500 جرام" required
-                       oninput="smartAutoFill(this.value, 'product')" onpaste="setTimeout(()=>smartAutoFill(this.value,'product'),50)">
+                <input type="text" id="productName" placeholder="مثال: جبنة عبور لاند 500 جرام" required>
                 <button type="button" class="btn btn-secondary btn-sm" id="productFetchImageByName" onclick="fetchProductImageByName('add')">
                   <i class="fa-solid fa-wand-magic-sparkles"></i> <span>صورة بالاسم</span>
                 </button>
@@ -1075,7 +1074,7 @@
             </div>
             <div class="form-group">
               <label for="searchFbnItems"><i class="fa-solid fa-magnifying-glass"></i> بحث (اسم / باركود / كود تتبع)</label>
-              <input type="text" id="searchFbnItems" placeholder="ابحث بالاسم أو الباركود أو كود التتبع..." oninput="applyFbnFilter()">
+              <input type="text" id="searchFbnItems" placeholder="ابحث بالاسم أو الباركود أو كود التتبع...">
             </div>
             <div class="form-group">
               <label for="fbnLabelSize"><i class="fa-solid fa-ruler-combined"></i> مقاس ورق الملصقات (Sticker Size)</label>
@@ -1191,7 +1190,7 @@
               <button type="button" class="btn btn-secondary" onclick="openCameraModal('modalEditBarcode')" title="مسح الباركود بالكاميرا">
                 <i class="fa-solid fa-camera"></i> <span>الكاميرا</span>
               </button>
-              <button type="button" class="btn btn-lookup" id="btnLookupModal" onclick="lookupBarcodeOnline('modalEditBarcode', true)" title="جلب بيانات السلعة تلقائياً برقم الباركود">
+              <button type="button" class="btn btn-lookup" id="btnLookupModal" title="جلب بيانات السلعة تلقائياً برقم الباركود">
                 <i class="fa-solid fa-cloud-arrow-down"></i> <span>جلب البيانات</span>
               </button>
             </div>

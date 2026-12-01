@@ -737,8 +737,12 @@
     if (view) load(view);
   }
 
+  let initialized = false;
+
   function init(connection) {
     supabase = connection;
+    if (initialized) return;
+    initialized = true;
     for (const node of document.querySelectorAll("[data-catalog-view]")) {
       const view = views[node.id] = { node, key: node.dataset.catalogView, form: node.querySelector("form"), page: 0, selected: new Set() };
       node.addEventListener("click", event => onAction(view, event));

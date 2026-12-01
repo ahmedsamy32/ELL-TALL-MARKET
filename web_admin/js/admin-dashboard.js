@@ -500,8 +500,12 @@
     if (tab === "analyticsTab") load("analytics");
   }
 
+  let initialized = false;
+
   function init(connection) {
     client = connection;
+    if (initialized) return;
+    initialized = true;
     $("refreshDashboard").addEventListener("click", () => load("dashboard"));
     $("refreshAnalytics").addEventListener("click", () => load("analytics"));
     $("exportAnalytics").addEventListener("click", exportAnalytics);

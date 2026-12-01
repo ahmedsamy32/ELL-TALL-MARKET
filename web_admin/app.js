@@ -26,7 +26,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   initPosScanner();
   initAuthListeners();
   await checkAuthState();
-});
+}, { once: true });
 
 // Close modals when pressing Escape
 document.addEventListener("keydown", (e) => {
@@ -44,7 +44,12 @@ document.addEventListener("keydown", (e) => {
 // 🔐 AUTHENTICATION & SESSION MANAGEMENT
 // ==========================================
 
+let authListenersInitialized = false;
+
 function initAuthListeners() {
+  if (authListenersInitialized) return;
+  authListenersInitialized = true;
+
   const loginForm = document.getElementById("loginForm");
   if (loginForm) {
     loginForm.addEventListener("submit", handleLogin);
@@ -371,7 +376,12 @@ function setAdminSidebar(open, restoreFocus = false) {
   else if (restoreFocus && wasOpen) toggle.focus();
 }
 
+let tabsInitialized = false;
+
 function initTabs() {
+  if (tabsInitialized) return;
+  tabsInitialized = true;
+
   const toggle = document.getElementById("adminSidebarToggle");
   toggle?.addEventListener("click", () => setAdminSidebar(toggle.getAttribute("aria-expanded") !== "true", true));
   for (const id of ["adminSidebarClose", "adminSidebarBackdrop"]) {
@@ -589,8 +599,6 @@ function loadStoreSectionsForSelect(prefix = "product", product = null) {
   const storeId = supplier.value;
   const savedId = product?.store_id === storeId ? product.section_id : null;
   const saved = savedId ? { id: savedId, name: product.store_sections?.name } : null;
-  clearTimeout(state.timer);
-  state.timer = null;
   state.sections = [];
   state.manual = Boolean(saved);
   state.saved = saved;
@@ -645,13 +653,11 @@ function initSectionForm(prefix) {
     state.saved = null;
     notice.textContent = "";
   });
-  document.getElementById(prefix + "Name").addEventListener("input", () => {
-    clearTimeout(state.timer);
-    state.timer = setTimeout(() => {
-      state.timer = null;
-      suggestFormSection(prefix);
-    }, 400);
-  });
+  const nameInput = document.getElementById(prefix + "Name");
+  nameInput.addEventListener("input", debounce(() => {
+    suggestFormSection(prefix);
+    if (prefix === "product") smartAutoFill(nameInput.value, prefix);
+  }, 350));
   loadStoreSectionsForSelect(prefix);
 }
 
@@ -1216,17 +1222,6 @@ async function saveModalEdit() {
   }
 }
 
-// Start Edit Mode in Tab 1
-function startEditModeInTab(productId) {
-  const p = productsList.find(item => item.id === productId);
-  if (!p) return;
-
-  selectAdminTab(document.querySelector('[data-tab="addProductTab"]'));
-
-  populateProductForm(p, "product");
-  window.scrollTo({ top: 0, behavior: "smooth" });
-}
-
 // Cancel Edit Mode in Tab 1
 function cancelEditMode() {
   const editingId = document.getElementById("editingProductId");
@@ -1503,39 +1498,39 @@ function linkBarcodeToExistingProduct(productId, barcode, prefix = "product") {
   }
 }
 
-// Check Barcode when entered in Tab 1
-function checkBarcodeForEdit(barcode) {
-  if (!barcode) return;
-  const editingId = document.getElementById("editingProductId").value;
-  const trimmed = barcode.trim();
-  const existing = productsList.find(p => {
-    const cf = p.custom_fields || {};
-    return (
-      (p.barcode && p.barcode.trim() === trimmed) ||
-      (cf.local_barcode && cf.local_barcode.trim() === trimmed) ||
-      (cf.international_barcode && cf.international_barcode.trim() === trimmed) ||
-      (cf.serial_number && cf.serial_number.trim() === trimmed)
-    );
-  });
-
-  if (existing && existing.id !== editingId) {
-    if (confirm(`تم العثور على سلعة مسجلة بهذا الباركود/الكود:\n"${existing.name}"\n\nهل ترغب في فتح وضع تعديل هذه السلعة وتعديل بياناتها أو باركودها؟`)) {
-      startEditModeInTab(existing.id);
-    }
-  }
+function debounce(callback, delay) {
+  let timer;
+  return () => {
+    clearTimeout(timer);
+    timer = setTimeout(callback, delay);
+  };
 }
+
+let formListenersInitialized = false;
 
 // Form Handlers
 function initFormListeners() {
+  if (formListenersInitialized) return;
+  formListenersInitialized = true;
+
   initSectionForm("product");
   initSectionForm("modalEdit");
   for (const prefix of ["product", "modalEdit"]) {
     const refreshPieces = () => updateStockPieces(prefix);
     document.getElementById(`${prefix}Stock`).addEventListener("input", refreshPieces);
     document.getElementById(`${prefix}PackSize`).addEventListener("input", refreshPieces);
-    for (const field of ["Sku", "Barcode"]) {
-      document.getElementById(`${prefix}${field}`).addEventListener("input", () => refreshVariantSkus(prefix));
-    }
+    const refreshSkus = () => refreshVariantSkus(prefix);
+    document.getElementById(`${prefix}Sku`).addEventListener("input", refreshSkus);
+    const barcodeInput = document.getElementById(`${prefix}Barcode`);
+    const isModal = prefix === "modalEdit";
+    barcodeInput.addEventListener(isModal ? "input" : "change", refreshSkus);
+    const lookupBarcode = () => lookupBarcodeOnline(barcodeInput.id, isModal);
+    barcodeInput.addEventListener("keydown", (e) => {
+      if (e.key !== "Enter" || e.isComposing) return;
+      e.preventDefault();
+      if (!e.repeat) lookupBarcode();
+    });
+    document.getElementById(isModal ? "btnLookupModal" : "btnLookupMain")?.addEventListener("click", lookupBarcode);
     refreshPieces();
   }
   const form = document.getElementById("addProductForm");
@@ -1551,29 +1546,6 @@ function initFormListeners() {
     modalEditForm.addEventListener("submit", async (e) => {
       e.preventDefault();
       await saveModalEdit();
-    });
-  }
-
-  const barcodeInput = document.getElementById("productBarcode");
-  if (barcodeInput) {
-    barcodeInput.addEventListener("change", () => {
-      checkBarcodeForEdit(barcodeInput.value.trim());
-    });
-    barcodeInput.addEventListener("keypress", (e) => {
-      if (e.key === "Enter") {
-        e.preventDefault();
-        lookupBarcodeOnline("productBarcode", false);
-      }
-    });
-  }
-
-  const modalBarcodeInput = document.getElementById("modalEditBarcode");
-  if (modalBarcodeInput) {
-    modalBarcodeInput.addEventListener("keypress", (e) => {
-      if (e.key === "Enter") {
-        e.preventDefault();
-        lookupBarcodeOnline("modalEditBarcode", true);
-      }
     });
   }
 
@@ -1612,20 +1584,14 @@ function initFormListeners() {
   }
 
   const searchInventory = document.getElementById("searchInventory");
-  if (searchInventory) searchInventory.addEventListener("input", applyInventoryFilter);
+  searchInventory?.addEventListener("input", debounce(applyInventoryFilter, 350));
+  document.getElementById("searchFbnItems")?.addEventListener("input", debounce(applyFbnFilter, 350));
 
   const filterCategory = document.getElementById("filterCategory");
   if (filterCategory) filterCategory.addEventListener("change", applyInventoryFilter);
 
   const filterSupplier = document.getElementById("filterSupplier");
   if (filterSupplier) filterSupplier.addEventListener("change", applyInventoryFilter);
-
-  // Smart Auto-Fill: listen to product name input
-  const productNameInput = document.getElementById("productName");
-  if (productNameInput) {
-    productNameInput.addEventListener("input", () => smartAutoFill(productNameInput.value, "product"));
-    productNameInput.addEventListener("paste", () => setTimeout(() => smartAutoFill(productNameInput.value, "product"), 50));
-  }
 }
 
 // Save Product to Supabase (Add or Edit)
@@ -1865,8 +1831,13 @@ function isPosCartLocked() {
   return posCheckoutBusy || Boolean(readPendingPosCheckout());
 }
 
+let posScannerInitialized = false;
+
 // Barcode Scanner Listener for POS
 function initPosScanner() {
+  if (posScannerInitialized) return;
+  posScannerInitialized = true;
+
   document.getElementById("btnRefreshPosHistory").addEventListener("click", loadPosHistory);
   document.getElementById("btnPrintPosShift").addEventListener("click", printPosShift);
   document.getElementById("posHistoryRows").addEventListener("click", handlePosHistoryAction);
@@ -1876,16 +1847,14 @@ function initPosScanner() {
   const scannerInput = document.getElementById("posBarcodeScanner");
   if (!scannerInput) return;
 
-  // High speed barcode scanner listener (triggers on Enter)
-  scannerInput.addEventListener("keypress", async (e) => {
-    if (e.key === "Enter") {
-      e.preventDefault();
-      const code = scannerInput.value.trim();
-      if (code) {
-        scannerInput.value = "";
-        await scanAndAddToCart(code);
-      }
-    }
+  scannerInput.addEventListener("keydown", (e) => {
+    if (e.key !== "Enter" || e.isComposing) return;
+    e.preventDefault();
+    if (e.repeat) return;
+    const code = scannerInput.value.trim();
+    if (!code) return;
+    scannerInput.value = "";
+    scanAndAddToCart(code);
   });
 }
 
@@ -2065,7 +2034,8 @@ function posGoToAddProduct(barcode) {
   const barcodeInput = document.getElementById("productBarcode");
   if (barcodeInput) {
     barcodeInput.value = barcode;
-    lookupBarcodeOnline("productBarcode", false);
+    refreshVariantSkus("product");
+    barcodeInput.focus();
   }
 }
 
@@ -2402,8 +2372,12 @@ async function openCameraModal(target = "productBarcode") {
         const input = document.getElementById(activeScanTarget);
         if (input) {
           input.value = cleaned;
-          const isModal = activeScanTarget.startsWith("modalEdit");
-          lookupBarcodeOnline(activeScanTarget, isModal);
+          if (activeScanTarget.startsWith("modalEdit")) {
+            lookupBarcodeOnline(activeScanTarget, true);
+          } else {
+            refreshVariantSkus("product");
+            input.focus();
+          }
         }
       }
     };
@@ -2656,8 +2630,11 @@ function autoSelectProductCategory(categorySelect, { categoryHint, name, descrip
 }
 
 const barcodeLookupRequests = new WeakMap();
+let isBarcodeLookupRunning = false;
 
 async function lookupBarcodeOnline(inputElementId = "productBarcode", isModal = false) {
+  if (isBarcodeLookupRunning) return;
+
   const prefix = isModal ? "modalEdit" : "product";
   const targetId = inputElementId || `${prefix}Barcode`;
   const inputEl = document.getElementById(targetId);
@@ -2670,8 +2647,6 @@ async function lookupBarcodeOnline(inputElementId = "productBarcode", isModal = 
     return;
   }
 
-  inputEl.value = barcode;
-  refreshVariantSkus(prefix);
   const request = Symbol();
   barcodeLookupRequests.set(inputEl, request);
   const isLatestLookup = () => barcodeLookupRequests.get(inputEl) === request;
@@ -2701,9 +2676,12 @@ async function lookupBarcodeOnline(inputElementId = "productBarcode", isModal = 
     if (statusEl && isLatestLookup()) statusEl.classList.add("hidden");
   };
 
-  showStatus(`جاري فحص الباركود (${barcode})...`, "loading");
-
+  isBarcodeLookupRunning = true;
   try {
+    inputEl.value = barcode;
+    refreshVariantSkus(prefix);
+    showStatus(`جاري فحص الباركود (${barcode})...`, "loading");
+
     // 1. أولاً: فحص قاعدة بيانات المستودع (الكاش المحلي + Supabase)
     const localProd = await findProductByBarcode(barcode);
     if (!isCurrentLookup()) {
@@ -2872,6 +2850,8 @@ async function lookupBarcodeOnline(inputElementId = "productBarcode", isModal = 
     console.error("Barcode lookup error:", err);
     showStatus(`❌ تعذر جلب البيانات: ${err.message}`, "error");
     setTimeout(hideStatus, 6000);
+  } finally {
+    isBarcodeLookupRunning = false;
   }
 }
 
@@ -3680,13 +3660,12 @@ async function handleImageFileSelected(fileInput, urlInputId, previewImgId, plac
 function dataURLtoBlob(dataurl) {
   const arr = dataurl.split(',');
   const mime = arr[0].match(/:(.*?);/)[1];
-  const bstr = atob(arr[1]);
-  let n = bstr.length;
-  const u8arr = new Uint8Array(n);
-  while (n--) {
-    u8arr[n] = bstr.charCodeAt(n);
+  const binary = atob(arr[1]);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < bytes.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
   }
-  return new Blob([u8arr], { type: mime });
+  return new Blob([bytes], { type: mime });
 }
 
 function compressImageFile(file, maxDimension = 1000, quality = 0.82, outputMime = "image/jpeg") {
@@ -4249,14 +4228,19 @@ function formatVariantOptionCode(rawValue) {
     : value.replace(/[^a-z]/g, "").slice(0, 4).toUpperCase();
 }
 
-function buildVariantChildSku(baseSku, selectedOptions, usedSkus = new Set()) {
+function buildVariantChildSku(baseSku, selectedOptions, usedSkus = new Set(), nextSuffixByBase = new Map()) {
   const optionCodes = selectedOptions.map(option => formatVariantOptionCode(option?.value ?? option) || "OPT");
   const base = [baseSku.trim() || "VAR", ...optionCodes].join("-");
+  const baseKey = base.toUpperCase();
   let sku = base;
-  for (let suffix = 2; usedSkus.has(sku.toUpperCase()); suffix++) {
-    sku = `${base}-${suffix}`;
+  let key = baseKey;
+  let suffix = nextSuffixByBase.get(baseKey) ?? 2;
+  for (let remaining = usedSkus.size; remaining > 0 && usedSkus.has(key); remaining--) {
+    sku = `${base}-${suffix++}`;
+    key = sku.toUpperCase();
   }
-  usedSkus.add(sku.toUpperCase());
+  nextSuffixByBase.set(baseKey, suffix);
+  usedSkus.add(key);
   return sku;
 }
 
@@ -4265,6 +4249,8 @@ function refreshVariantSkus(prefix, editingSku = null) {
   const baseSku = document.getElementById(`${prefix}Sku`)?.value.trim() ||
     document.getElementById(`${prefix}Barcode`)?.value.trim() || "";
   const usedSkus = new Set();
+  // Reserved SKUs only accumulate during this refresh.
+  const nextSuffixByBase = new Map();
   const automaticRows = [];
   for (const tr of tbody?.rows || []) {
     const input = tr.querySelector(".var-sku");
@@ -4279,7 +4265,7 @@ function refreshVariantSkus(prefix, editingSku = null) {
   }
   for (const tr of automaticRows) {
     const input = tr.querySelector(".var-sku");
-    const sku = buildVariantChildSku(baseSku, JSON.parse(tr.dataset.selectedOptions), usedSkus);
+    const sku = buildVariantChildSku(baseSku, JSON.parse(tr.dataset.selectedOptions), usedSkus, nextSuffixByBase);
     if (input !== editingSku) input.value = sku;
   }
 }
@@ -4684,14 +4670,7 @@ const COLOR_MAP = {
   'بنفسجي':'بنفسجي','Purple':'بنفسجي','كريمي':'كريمي','Cream':'كريمي'
 };
 
-let _autoFillTimer = null;
-
 function smartAutoFill(nameText, prefix = 'product') {
-  clearTimeout(_autoFillTimer);
-  _autoFillTimer = setTimeout(() => _doSmartAutoFill(nameText, prefix), 350);
-}
-
-function _doSmartAutoFill(nameText, prefix) {
   if (!nameText || nameText.trim().length < 3) {
     const hintsBox = document.getElementById('autoFillHints');
     if (hintsBox) hintsBox.classList.add('hidden');

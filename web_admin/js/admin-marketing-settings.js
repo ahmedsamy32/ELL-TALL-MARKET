@@ -760,9 +760,13 @@
     }
   }
 
+  let initialized = false;
+
   window.AdminMarketingSettings = {
     init(client) {
       supabase = client;
+      if (initialized) return;
+      initialized = true;
       for (const node of document.querySelectorAll("[data-marketing-view]")) {
         const key = node.dataset.marketingView;
         const view = { node, key, content: node.querySelector("[data-marketing-content]"), filters: node.querySelector(".delivery-filters") };
