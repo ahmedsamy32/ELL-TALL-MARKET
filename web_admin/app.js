@@ -565,14 +565,30 @@ function detectProductSubCategory(productName, storeSections = []) {
 
 const sectionForms = {};
 
+function sectionOptionValue(section) {
+  return section.id ?? section.name;
+}
+
 function autoSelectProductSubCategory(productName, description = '', brand = '', prefix = 'product') {
   const state = sectionForms[prefix];
+  const { select, supplier } = state;
+  if (prefix === "product" && !supplier.value) {
+    if (state.sections !== defaultProductSections) {
+      state.sections = defaultProductSections;
+      select.replaceChildren(
+        new Option("-- اختر أو يُحدد تلقائياً --", ""),
+        ...state.sections.map(section => new Option(section.name, sectionOptionValue(section)))
+      );
+    }
+    select.disabled = false;
+  }
+
   if (state.manual) return;
-  state.select.value = "";
+  select.value = "";
   for (const field of [productName, description, brand]) {
     const section = matchProductSection(field, state.sections);
     if (section) {
-      state.select.value = section.id;
+      select.value = sectionOptionValue(section);
       return;
     }
   }
@@ -593,37 +609,59 @@ async function fetchStoreSections(storeId) {
   return data;
 }
 
-function loadStoreSectionsForSelect(prefix = "product", product = null) {
+async function resolveStoreSectionId(storeId, name) {
+  const { data, error } = await supabaseClient.rpc("resolve_bulk_store_section", {
+    p_store_id: storeId,
+    p_name: name
+  });
+  if (error || !data) throw error || new Error("تعذّر ربط الفئة الفرعية بالمتجر.");
+  return data;
+}
+
+function loadStoreSectionsForSelect(prefix = "product", product = null, defaultChoice = null) {
   const state = sectionForms[prefix];
   const { select, supplier, notice } = state;
   const storeId = supplier.value;
   const savedId = product?.store_id === storeId ? product.section_id : null;
   const saved = savedId ? { id: savedId, name: product.store_sections?.name } : null;
+  const loadToken = Symbol();
+  state.loadToken = loadToken;
   state.sections = [];
-  state.manual = Boolean(saved);
+  state.manual = Boolean(saved || defaultChoice);
   state.saved = saved;
+  state.defaultChoice = defaultChoice;
   state.pending = null;
   state.failed = false;
   notice.textContent = "";
+  if (!storeId && prefix === "product") {
+    suggestFormSection(prefix);
+    if (defaultChoice) select.value = sectionOptionValue(defaultChoice);
+    return;
+  }
+
   select.disabled = true;
   select.replaceChildren(new Option(storeId ? "جارٍ تحميل أقسام المتجر…" : "اختر المتجر أولًا", ""));
   if (!storeId) return;
 
   const pending = fetchStoreSections(storeId).then(rows => {
-    if (state.pending !== pending) return;
+    if (state.loadToken !== loadToken || supplier.value !== storeId) return;
     const unique = new Map();
     for (const row of rows) {
       const key = normalizeSectionName(row.name);
       if (key && (!unique.has(key) || row.id === savedId)) unique.set(key, row);
     }
     state.sections = Array.from(unique.values(), withSectionPhrases);
+    const existingChoice = defaultChoice && unique.get(normalizeSectionName(defaultChoice.name));
+    if (existingChoice) state.defaultChoice = null;
+    else if (defaultChoice) state.sections.push(defaultChoice);
     select.replaceChildren(
       new Option(state.sections.length ? "-- اختر أو يُحدد تلقائياً --" : "لا توجد أقسام مسجّلة لهذا المتجر", ""),
-      ...state.sections.map(section => new Option(section.name, section.id))
+      ...state.sections.map(section => new Option(section.name, sectionOptionValue(section)))
     );
     select.disabled = state.sections.length === 0;
-    if (saved) {
-      select.value = saved.id;
+    const selected = saved || existingChoice || defaultChoice;
+    if (selected) {
+      select.value = sectionOptionValue(selected);
       if (!select.value) {
         select.value = "";
         notice.textContent = "القسم المحفوظ غير متاح في القائمة. سيبقى مرتبطًا بالسلعة حتى تختار قسمًا آخر.";
@@ -632,7 +670,7 @@ function loadStoreSectionsForSelect(prefix = "product", product = null) {
       suggestFormSection(prefix);
     }
   }).catch(error => {
-    if (state.pending !== pending) return;
+    if (state.loadToken !== loadToken || supplier.value !== storeId) return;
     state.failed = true;
     select.replaceChildren(new Option("تعذّر تحميل الأقسام", ""));
     notice.textContent = "أعد اختيار المتجر للمحاولة مجددًا.";
@@ -647,10 +685,11 @@ function initSectionForm(prefix) {
   const supplier = document.getElementById(prefix + "Supplier");
   const notice = document.getElementById(prefix + "SectionNotice");
   const state = sectionForms[prefix] = { select, supplier, notice };
-  supplier.addEventListener("change", () => loadStoreSectionsForSelect(prefix));
+  supplier.addEventListener("change", () => loadStoreSectionsForSelect(prefix, null, state.defaultChoice));
   select.addEventListener("change", () => {
     state.manual = true;
     state.saved = null;
+    state.defaultChoice = state.sections.find(section => !section.id && sectionOptionValue(section) === select.value) || null;
     notice.textContent = "";
   });
   const nameInput = document.getElementById(prefix + "Name");
@@ -661,21 +700,28 @@ function initSectionForm(prefix) {
   loadStoreSectionsForSelect(prefix);
 }
 
-async function resolveProductSection(prefix, storeId) {
+async function resolveProductSection(prefix, storeId, { name, description, brand }) {
   const state = sectionForms[prefix];
+  const supplierId = state.supplier.value;
+  const loadToken = state.loadToken;
   const pending = state.pending;
-  if (!pending) return null;
-  await pending;
-  if (pending !== state.pending || storeId !== state.supplier.value) {
-    throw new Error("تغيّر المتجر أثناء الحفظ. راجع القسم وأعد الحفظ.");
-  }
+  const checkCurrentStore = () => {
+    if (loadToken !== state.loadToken || supplierId !== state.supplier.value || (supplierId && supplierId !== storeId)) {
+      throw new Error("تغيّر المتجر أثناء الحفظ. راجع القسم وأعد الحفظ.");
+    }
+  };
+  if (pending) await pending;
+  checkCurrentStore();
   if (state.failed) throw new Error("تعذّر تحميل أقسام المتجر. أعد اختيار المتجر قبل الحفظ.");
-  if (state.timer) {
-    clearTimeout(state.timer);
-    state.timer = null;
-    suggestFormSection(prefix);
-  }
-  return state.sections.find(section => section.id === state.select.value) || state.saved;
+
+  autoSelectProductSubCategory(name, description, brand, prefix);
+  const section = state.sections.find(item => sectionOptionValue(item) === state.select.value) || state.saved;
+  if (!section || section.id) return section;
+
+  if (!storeId) throw new Error("اختر المورّد/المتجر لحفظ الفئة الفرعية.");
+  const id = await resolveStoreSectionId(storeId, section.name);
+  checkCurrentStore();
+  return { ...section, id };
 }
 
 // Load Inventory / Products from Supabase
@@ -707,18 +753,122 @@ async function loadInventory() {
 const productUnits = ["قطعة", "علبة", "كيس", "كرتونة", "باكت", "كيلو", "جرام", "لتر", "زجاجة", "عبوة"];
 const warehouseQuantityFormat = new Intl.NumberFormat("ar-EG");
 
-function generateProductSku(prefix) {
-  const nameInput = document.getElementById(`${prefix}Name`);
-  const words = nameInput.value.normalize("NFKC").match(/\p{L}[\p{L}\p{M}]*/gu) || [];
-  if (!words.length) {
+const skuArabicLetters = {
+  ا: "A", أ: "A", إ: "A", آ: "A", ب: "B", ت: "T", ط: "T", ث: "TH",
+  ج: "J", ح: "H", ه: "H", ة: "H", خ: "KH", د: "D", ض: "D", ذ: "Z",
+  ز: "Z", ظ: "Z", ر: "R", س: "S", ص: "S", ش: "SH", ع: "O", غ: "GH",
+  ف: "F", ق: "Q", ك: "K", ل: "L", م: "M", ن: "N", و: "W", ي: "Y", ى: "Y"
+};
+
+const skuConnectorWords = new Set([
+  "بطعم", "بنكهة", "من", "في", "مع", "بدون", "حجم", "وزن", "عبوة",
+  "of", "with", "by", "the", "and"
+]);
+
+const skuUnits = {
+  "كيلو جرام": "KG", كيلوجرام: "KG", كجم: "KG", كيلو: "KG", kg: "KG",
+  جرام: "G", غرام: "G", جم: "G", غ: "G", g: "G", gr: "G", gm: "G",
+  "مللي لتر": "ML", "ملي لتر": "ML", ملليلتر: "ML", مليلتر: "ML", مللي: "ML", مل: "ML", ml: "ML",
+  لتر: "L", l: "L", lt: "L", ltr: "L",
+  جيجا: "GB", gb: "GB", تيرا: "TB", tb: "TB",
+  قطعة: "PCS", pcs: "PCS", وات: "W", w: "W", سم: "CM", cm: "CM"
+};
+
+const skuUnitAlternatives = Object.keys(skuUnits).sort((a, b) => b.length - a.length).join("|");
+const skuUnitPattern = new RegExp("(?<!\\p{L})(?:" + skuUnitAlternatives + ")(?!\\p{L})", "giu");
+const skuMeasurementPattern = new RegExp(
+  "(?:^|[^\\p{L}\\p{N}.])(\\d+(?:\\.\\d+)?)\\s*(" + skuUnitAlternatives + ")(?![\\p{L}\\p{N}])",
+  "iu"
+);
+
+function normalizeArabicDigits(value) {
+  return String(value).replace(/[٠-٩۰-۹]/g, digit => String(digit.charCodeAt(0) & 15));
+}
+
+function normalizeSkuText(rawText) {
+  return normalizeArabicDigits(String(rawText ?? "").normalize("NFKD"))
+    .replace(/[\p{M}ـ]/gu, "").replace(/\s+/g, " ").trim();
+}
+
+function toAsciiCode(rawText, maxLen = 3) {
+  const words = normalizeSkuText(rawText).match(/[\p{L}\p{N}]+/gu) || [];
+  const text = words.map(word => word.replace(/^ال/u, ""))
+    .filter(word => !skuConnectorWords.has(word.toLowerCase())).join("");
+  return Array.from(text, letter => skuArabicLetters[letter] ?? letter).join("")
+    .toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, maxLen) || "ITM";
+}
+
+function formatSkuSize(rawSize) {
+  const size = normalizeSkuText(rawSize).replace(/^(?:مقاس|size)\s+/iu, "")
+    .replace(/٫/g, ".").replace(/٬/g, "").replace(/×/g, "X");
+  if (!/[\p{L}\p{N}]/u.test(size)) return "";
+
+  const converted = size.replace(skuUnitPattern, unit => skuUnits[unit.toLowerCase()]);
+  const compact = converted.replace(/\s+/g, "").toUpperCase();
+  return /^[A-Z0-9.]+$/.test(compact) ? compact : toAsciiCode(converted, Infinity);
+}
+
+function skuBarcodeDigits(barcode) {
+  return normalizeArabicDigits(String(barcode ?? "").normalize("NFKC")).replace(/\D/g, "");
+}
+
+function findSkuBrandCode(digits) {
+  if (digits.length < 7) return "GEN";
+
+  const barcodePrefix = digits.slice(0, 7);
+  let savedCode;
+  for (const product of productsList) {
+    const fields = product.custom_fields || {};
+    const barcode = [product.barcode, fields.international_barcode, fields.local_barcode]
+      .map(skuBarcodeDigits).find(code => code.startsWith(barcodePrefix));
+    if (!barcode) continue;
+
+    const brand = String(fields.brand ?? "").trim() || String(product.brand ?? "").trim();
+    if (brand) return toAsciiCode(brand);
+
+    // A generated SKU can carry a borrowed brand code even when its brand field is empty.
+    const sku = String(product.sku ?? "").trim().toUpperCase();
+    const parts = /^([A-Z0-9]{1,3})-[A-Z0-9]{1,3}(?:-[A-Z0-9.]+)?-(\d{4})$/.exec(sku);
+    if (!savedCode && parts?.[2] === barcode.slice(-4)) savedCode = parts[1];
+  }
+  return savedCode || "GEN";
+}
+
+function nextSkuSerial(baseSku) {
+  const prefix = baseSku + "-";
+  const matching = productsList.map(product => String(product.sku ?? "").trim().toUpperCase())
+    .filter(sku => sku.startsWith(prefix));
+  const usedSkus = new Set(matching);
+  for (let number = matching.length + 1; number <= 9999; number++) {
+    const serial = String(number).padStart(4, "0");
+    if (!usedSkus.has(prefix + serial)) return serial;
+  }
+  return "";
+}
+
+function generateProductSku(prefix = 'product') {
+  const nameInput = document.getElementById(prefix + "Name");
+  const name = nameInput.value.trim();
+  if (!name) {
     alert("اكتب اسم السلعة أولًا لتوليد كود الصنف.");
     nameInput.focus();
     return;
   }
-  const initials = words.slice(0, 5).map(word => Array.from(word)[0]).join("").toUpperCase();
-  const number = document.getElementById(`${prefix}Barcode`).value.replace(/[^\p{Nd}]/gu, "");
-  const suffix = number || String(Math.floor(100000 + Math.random() * 900000));
-  document.getElementById(`${prefix}Sku`).value = `${initials}-${suffix}`;
+
+  const brand = document.getElementById(prefix + "Brand").value.trim();
+  const digits = skuBarcodeDigits(document.getElementById(prefix + "Barcode").value);
+  const brandCode = brand ? toAsciiCode(brand, 3) : findSkuBrandCode(digits);
+  const cleanName = normalizeSkuText(name).replace(/\p{N}+/gu, " ").replace(skuUnitPattern, " ");
+  const itemCode = toAsciiCode(cleanName, 3);
+  const sizeCode = formatSkuSize(document.getElementById(prefix + "Size").value);
+  const baseSku = [brandCode, itemCode, sizeCode].filter(Boolean).join("-");
+  const suffixCode = digits ? digits.slice(-4) : nextSkuSerial(baseSku);
+  if (!suffixCode) {
+    alert("نفدت الأرقام التسلسلية المكوّنة من أربع خانات لهذه البادئة.");
+    return;
+  }
+
+  document.getElementById(prefix + "Sku").value = baseSku + "-" + suffixCode;
   refreshVariantSkus(prefix);
 }
 
@@ -1117,7 +1267,7 @@ async function saveModalEdit() {
     }
 
     const existingProd = productsList.find(p => p.id === productId);
-    const section = await resolveProductSection("modalEdit", targetStoreId);
+    const section = await resolveProductSection("modalEdit", targetStoreId, { name, description, brand });
     const existingCustomFields = (existingProd && existingProd.custom_fields && typeof existingProd.custom_fields === 'object')
       ? { ...existingProd.custom_fields }
       : {};
@@ -1654,7 +1804,7 @@ async function saveProduct() {
 
     let existingCustomFields = {};
     const warehouseFields = warehouseProductFields("product");
-    const section = await resolveProductSection("product", targetStoreId);
+    const section = await resolveProductSection("product", targetStoreId, { name, description, brand });
     if (editingId) {
       const existingProd = productsList.find(p => p.id === editingId);
       if (existingProd && existingProd.custom_fields && typeof existingProd.custom_fields === 'object') {
@@ -4161,75 +4311,20 @@ function getVariantGroupsFromContainer(prefix) {
   return groups;
 }
 
-const arabicVariantLetters = {
-  ا: "A", ب: "B", ت: "T", ث: "TH", ج: "G", ح: "H", خ: "KH",
-  د: "D", ذ: "DH", ر: "R", ز: "Z", س: "S", ش: "SH", ص: "S",
-  ض: "D", ط: "T", ظ: "Z", ع: "A", غ: "GH", ف: "F", ق: "Q",
-  ك: "K", ل: "L", م: "M", ن: "N", ه: "H", ة: "H", و: "W",
-  ي: "Y", ى: "Y", ء: "A"
-};
-
-// These two established option codes use different spelling from the letter map.
-const arabicVariantSpellings = new Map([["جملي", "GML"], ["جبنة", "JBN"]]);
-
-const variantColorCodes = new Map([
-  ["اسود", "BLK"], ["black", "BLK"], ["ابيض", "WHT"], ["white", "WHT"],
-  ["احمر", "RED"], ["red", "RED"], ["ازرق", "BLU"], ["blue", "BLU"],
-  ["اخضر", "GRN"], ["green", "GRN"], ["اصفر", "YLW"], ["yellow", "YLW"],
-  ["كحلي", "NVY"], ["navy", "NVY"], ["رمادي", "GRY"], ["رصاصي", "GRY"],
-  ["gray", "GRY"], ["grey", "GRY"], ["بني", "BRN"], ["brown", "BRN"],
-  ["بيج", "BEG"], ["beige", "BEG"], ["ذهبي", "GLD"], ["gold", "GLD"],
-  ["فضي", "SLV"], ["silver", "SLV"]
-]);
-
-const variantUnits = {
-  مل: "ML", ملليلتر: "ML", مليلتر: "ML", ml: "ML",
-  لتر: "L", l: "L",
-  جم: "G", جرام: "G", غرام: "G", g: "G",
-  كجم: "KG", كيلو: "KG", كيلوجرام: "KG", "كيلو جرام": "KG", kg: "KG",
-  جيجا: "GB", gb: "GB", تيرا: "TB", tb: "TB",
-  وات: "W", w: "W", سم: "CM", cm: "CM"
-};
-const variantMeasurementPattern = new RegExp(
-  "(?:^|[^\\p{L}\\p{N}.])(\\d+(?:\\.\\d+)?)\\s*(" + Object.keys(variantUnits).join("|") + ")(?![\\p{L}\\p{N}])",
-  "u"
-);
-
-function normalizeVariantOptionText(text) {
-  return String(text ?? "").normalize("NFKD").toLowerCase()
-    .replace(/[\p{M}ـ]/gu, "").replace(/\s+/g, " ").trim();
-}
-
-function transliterateArabicToCode(text) {
-  const words = normalizeVariantOptionText(text).replace(/(^|[^\p{L}])ال(?=\p{Script=Arabic})/gu, "$1");
-  const special = arabicVariantSpellings.get(words);
-  if (special) return special;
-  return Array.from(words, char => arabicVariantLetters[char] || (/[a-z]/.test(char) ? char.toUpperCase() : ""))
-    .join("").slice(0, 4);
-}
-
 function formatVariantOptionCode(rawValue) {
-  const value = normalizeVariantOptionText(rawValue)
-    .replace(/[٠-٩]/g, digit => String(digit.charCodeAt(0) - "٠".charCodeAt(0)))
-    .replace(/[۰-۹]/g, digit => String(digit.charCodeAt(0) - "۰".charCodeAt(0)))
+  const value = normalizeSkuText(rawValue).replace(/^(?:مقاس|size)\s+/iu, "")
     .replace(/٫/g, ".").replace(/٬/g, "");
-  const size = value.replace(/^(?:مقاس|size)\s+/, "");
-  if (/^(?:[sml]|x+s|x+l|\d+xl|\d+(?:\.\d+)?)$/.test(size)) return size.toUpperCase();
+  const measurement = value.match(skuMeasurementPattern);
+  if (measurement) return measurement[1] + skuUnits[measurement[2].toLowerCase()];
 
-  const measurement = value.match(variantMeasurementPattern);
-  if (measurement) return measurement[1] + variantUnits[measurement[2]];
-
-  const term = value.replace(/^ال(?=\p{Script=Arabic})/u, "");
-  const color = variantColorCodes.get(term);
-  if (color) return color;
-  if (/^#(?:[0-9a-f]{3}|[0-9a-f]{6}|[0-9a-f]{8})$/.test(value)) return value.slice(1).toUpperCase();
-  return /\p{Script=Arabic}/u.test(term)
-    ? transliterateArabicToCode(value)
-    : value.replace(/[^a-z]/g, "").slice(0, 4).toUpperCase();
+  // Keep complete numeric sizes and hex colors that already have a standard representation.
+  if (/^\d+\.\d+$/.test(value)) return value;
+  const fullCode = /^(?:[sml]|x+s|x+l|\d+xl|\d+|#(?:[0-9a-f]{3}|[0-9a-f]{6}|[0-9a-f]{8}))$/i.test(value);
+  return toAsciiCode(value, fullCode ? value.length : 3);
 }
 
 function buildVariantChildSku(baseSku, selectedOptions, usedSkus = new Set(), nextSuffixByBase = new Map()) {
-  const optionCodes = selectedOptions.map(option => formatVariantOptionCode(option?.value ?? option) || "OPT");
+  const optionCodes = selectedOptions.map(option => formatVariantOptionCode(option?.value ?? option));
   const base = [baseSku.trim() || "VAR", ...optionCodes].join("-");
   const baseKey = base.toUpperCase();
   let sku = base;
@@ -4908,12 +5003,8 @@ function parseBulkRows(rawRows, { sheet, date1904 = false } = {}) {
   renderBulkPreview();
 }
 
-function normalizeBulkDigits(value) {
-  return String(value).replace(/[٠-٩۰-۹]/g, digit => String(digit.charCodeAt(0) & 15));
-}
-
 function parseBulkExpiryDate(value, date1904 = false) {
-  const text = normalizeBulkDigits(value).trim();
+  const text = normalizeArabicDigits(value).trim();
   let year, month, day;
   if (typeof value === 'number' || /^\d{5}(?:\.\d+)?$/.test(text)) {
     const parsed = XLSX.SSF.parse_date_code(Number(text), { date1904 });
@@ -4936,14 +5027,14 @@ const bulkYes = new Set(['1', 'true', 'yes', 'نعم', 'صح', 'صحيح', 'مت
 const bulkNo = new Set(['0', 'false', 'no', 'لا', 'خطأ', 'غير متوفر', 'غير نشط'].map(normalizeSectionName));
 
 function parseBulkFlag(value) {
-  const key = normalizeSectionName(normalizeBulkDigits(value));
+  const key = normalizeSectionName(normalizeArabicDigits(value));
   if (bulkYes.has(key)) return true;
   if (bulkNo.has(key)) return false;
   return null;
 }
 
 function bulkNumber(value) {
-  const normalized = normalizeBulkDigits(value ?? '').replace(/٫/g, '.');
+  const normalized = normalizeArabicDigits(value ?? '').replace(/٫/g, '.');
   return /^\d+(?:\.\d+)?$/.test(normalized) ? Number(normalized) : NaN;
 }
 
@@ -5050,13 +5141,9 @@ async function resolveBulkProductSection(row, storeId, sections) {
     throw new Error("معرّف الفئة الفرعية غير مسجّل لهذا المتجر.");
   }
 
-  const { data, error } = await supabaseClient.rpc('resolve_bulk_store_section', {
-    p_store_id: storeId,
-    p_name: name
-  });
-  if (error || !data) throw error || new Error('Store section ID was not returned.');
-  sections.push(withSectionPhrases({ id: data, name }));
-  return data;
+  const id = await resolveStoreSectionId(storeId, name);
+  sections.push(withSectionPhrases({ id, name }));
+  return id;
 }
 
 async function saveBulkProducts() {

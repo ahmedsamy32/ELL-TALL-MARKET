@@ -253,20 +253,6 @@ body {
   display: none;
 }
 
-#mainContainer .tab-content > .card,
-#mainContainer .pos-grid > div > .card {
-  border: none;
-  box-shadow: none;
-  border-radius: 0;
-  margin: 0;
-  padding: 0;
-  background: transparent;
-}
-
-#posTab .pos-grid {
-  margin-block-end: 1.5rem;
-}
-
 /* Dashboard and analytics */
 .dashboard-heading,
 .dashboard-periods {
@@ -903,19 +889,38 @@ input:focus, select:focus, textarea:focus {
 }
 
 /* POS Cashier Layout */
-.pos-grid {
+#posTab.active {
   display: grid;
-  grid-template-columns: 1fr 380px;
-  gap: 1.5rem;
+  grid-template-columns: minmax(0, 1fr) 380px;
+  grid-template-areas:
+    "scanner summary"
+    "title summary"
+    "items summary"
+    "history history";
+  column-gap: 1.5rem;
+}
+
+.pos-items-title {
+  grid-area: title;
+}
+
+#posReceiptItems {
+  grid-area: items;
 }
 
 @media (max-width: 992px) {
-  .pos-grid {
-    grid-template-columns: 1fr;
+  #posTab.active {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-areas: "scanner" "title" "items" "summary" "history";
+  }
+
+  .pos-receipt {
+    margin-block-start: 1.5rem;
   }
 }
 
 .pos-scanner-box {
+  grid-area: scanner;
   background: linear-gradient(135deg, var(--primary) 0%, var(--primary-dark) 100%);
   color: white;
   padding: 1.5rem;
@@ -933,6 +938,8 @@ input:focus, select:focus, textarea:focus {
 }
 
 .pos-receipt {
+  grid-area: summary;
+  align-self: start;
   background: white;
   border: 1px solid var(--border);
   border-radius: 16px;
@@ -1402,6 +1409,7 @@ tr:hover {
 }
 
 .pos-history {
+  grid-area: history;
   margin-top: 1.5rem;
 }
 
