@@ -247,6 +247,8 @@ function showAppUI() {
 }
 
 function showLoginUI() {
+  clearProductImageLookup("product");
+  clearProductImageLookup("modalEdit");
   resetPosSession();
   setAdminSidebar(false);
   window.AdminDashboard?.setSession(null);
@@ -1129,6 +1131,7 @@ function openEditModal(productId) {
     return;
   }
 
+  clearProductImageLookup("modalEdit");
   // Populate Categories in modal
   const catSelect = document.getElementById("modalEditCategory");
   if (catSelect) {
@@ -1205,6 +1208,7 @@ function openEditModal(productId) {
 }
 
 function closeEditModal() {
+  clearProductImageLookup("modalEdit");
   const modal = document.getElementById("editProductModal");
   if (modal) modal.classList.remove("active");
 }
@@ -1374,6 +1378,7 @@ async function saveModalEdit() {
 
 // Cancel Edit Mode in Tab 1
 function cancelEditMode() {
+  clearProductImageLookup("product");
   const editingId = document.getElementById("editingProductId");
   if (editingId) editingId.value = "";
 
@@ -1525,6 +1530,7 @@ function getUnlinkedProductsOptions() {
 }
 
 function populateProductForm(prod, prefix = "product", overrideBarcode = "") {
+  clearProductImageLookup(prefix);
   const cf = prod.custom_fields || {};
 
   const barcodeInput = document.getElementById(`${prefix}Barcode`);
@@ -2676,52 +2682,156 @@ async function requestGoogleProductLookup(payload, signal) {
   return data?.found === true ? data.product || null : null;
 }
 
+const productImageLookups = new Map();
+
+function clearProductImageLookup(prefix) {
+  const lookup = productImageLookups.get(prefix);
+  if (lookup) {
+    productImageLookups.delete(prefix);
+    lookup.controller.abort();
+    lookup.button.disabled = false;
+  }
+  document.getElementById(`${prefix}CandidateImages`)?.remove();
+}
+
+function lookupImageUrl(value) {
+  const url = typeof value === "string" ? value.trim() : "";
+  return /^(?:https?:\/\/|data:image\/)/.test(url) ? url : "";
+}
+
+function renderProductImageCandidates(prefix, urls, primaryUrl, selectImage) {
+  const preview = document.getElementById(`${prefix}ImagePreviewContainer`);
+  if (!preview || urls.length < 2) return;
+
+  const strip = document.createElement("div");
+  strip.id = `${prefix}CandidateImages`;
+  strip.setAttribute("role", "group");
+  strip.setAttribute("aria-label", "صور بديلة للمنتج");
+  Object.assign(strip.style, {
+    display: "flex",
+    gap: "8px",
+    overflowX: "auto",
+    maxWidth: "320px",
+    padding: "3px",
+    marginBottom: "12px"
+  });
+
+  const setSelected = (candidate, selected) => {
+    candidate.setAttribute("aria-pressed", String(selected));
+    candidate.style.borderColor = selected ? "#2563eb" : "transparent";
+  };
+
+  for (const [index, url] of [...new Set([primaryUrl, ...urls])].entries()) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.setAttribute("aria-label", `اختيار صورة المنتج ${index + 1}`);
+    Object.assign(button.style, {
+      flex: "0 0 56px",
+      width: "56px",
+      height: "56px",
+      boxSizing: "border-box",
+      padding: "0",
+      border: "2px solid transparent",
+      borderRadius: "6px",
+      background: "#fff",
+      overflow: "hidden",
+      cursor: "pointer"
+    });
+
+    const image = document.createElement("img");
+    image.src = url;
+    image.alt = "";
+    image.loading = "lazy";
+    Object.assign(image.style, { display: "block", width: "100%", height: "100%", objectFit: "contain" });
+    button.append(image);
+
+    setSelected(button, url === primaryUrl);
+    button.addEventListener("click", () => {
+      if (!selectImage(url)) return;
+      for (const candidate of strip.children) setSelected(candidate, candidate === button);
+    });
+    strip.append(button);
+  }
+
+  preview.after(strip);
+}
+
 async function fetchProductImageByName(mode) {
   const isEdit = mode === "edit";
   const prefix = isEdit ? "modalEdit" : "product";
   const button = document.getElementById(`${prefix}FetchImageByName`);
-  if (button.disabled) return;
+  if (!button || button.disabled) return;
 
   const nameInput = document.getElementById(`${prefix}Name`);
-  const name = nameInput.value.trim();
-  if (!name) {
+  const productName = nameInput.value.trim();
+  if (!productName) {
     alert("اكتب اسم المنتج أولاً.");
     nameInput.focus();
     return;
   }
 
+  const brandInput = document.getElementById(`${prefix}Brand`);
+  const productBrand = brandInput.value.trim();
   const barcodeInput = document.getElementById(`${prefix}Barcode`);
-  const barcode = cleanBarcode(barcodeInput.value);
-  const searchName = /^97[89]/.test(barcode) ? `كتاب ${name}` : name;
+  const readBarcode = () => normalizeArabicDigits(cleanBarcode(barcodeInput.value));
+  const barcode = readBarcode();
+  const query = /^97[89]/.test(barcode) ? `كتاب ${productName}` : productName;
   const imageInput = document.getElementById(`${prefix}ImageUrl`);
   const productIdInput = document.getElementById(isEdit ? "modalEditProductId" : "editingProductId");
   const initialImage = imageInput.value;
   const productId = productIdInput.value;
-  const isCurrentLookup = () => productIdInput.value === productId &&
-    nameInput.value.trim() === name && cleanBarcode(barcodeInput.value) === barcode &&
-    imageInput.value === initialImage;
+  const userId = currentUser?.id;
 
+  clearProductImageLookup(prefix);
   const controller = new AbortController();
+  const lookup = { controller, button };
+  productImageLookups.set(prefix, lookup);
+
+  const isCurrentProduct = () => productImageLookups.get(prefix) === lookup &&
+    currentUser?.id === userId && productIdInput.value === productId &&
+    nameInput.value.trim() === productName && brandInput.value.trim() === productBrand &&
+    readBarcode() === barcode;
+  const isCurrentLookup = () => isCurrentProduct() && imageInput.value === initialImage;
+  const selectImage = (url) => {
+    if (!isCurrentProduct()) {
+      if (productImageLookups.get(prefix) === lookup) clearProductImageLookup(prefix);
+      return false;
+    }
+    imageInput.value = url;
+    updateImagePreview(imageInput.id, `${prefix}ImagePreview`, `${prefix}ImagePlaceholder`);
+    return true;
+  };
+  const invalidateLookup = () => clearProductImageLookup(prefix);
+  for (const field of [nameInput, brandInput, barcodeInput, imageInput]) {
+    field.addEventListener("input", invalidateLookup, { signal: controller.signal });
+  }
+  brandInput.addEventListener("change", invalidateLookup, { signal: controller.signal });
+
   const timeout = setTimeout(() => controller.abort(), 15000);
   button.disabled = true;
   try {
-    const product = await requestGoogleProductLookup({ query: searchName }, controller.signal);
-    if (!isCurrentLookup()) return;
+    const product = await requestGoogleProductLookup({ query, brand: productBrand }, controller.signal);
+    if (!isCurrentLookup() || controller.signal.aborted) return;
 
-    const imageUrl = typeof product?.image_url === "string" ? product.image_url.trim() : "";
-    if (!imageUrl) {
+    const candidates = Array.isArray(product?.candidate_images) ? product.candidate_images : [];
+    const urls = [...new Set(candidates.map(candidate =>
+      lookupImageUrl(typeof candidate === "string" ? candidate : candidate?.image_url || candidate?.url)
+    ).filter(Boolean))];
+    const primaryUrl = lookupImageUrl(product?.image_url) || urls[0];
+    if (!primaryUrl) {
       alert("لم نجد صورة بهذا الاسم.");
       return;
     }
 
-    imageInput.value = imageUrl;
-    updateImagePreview(imageInput.id, `${prefix}ImagePreview`, `${prefix}ImagePlaceholder`);
+    if (selectImage(primaryUrl)) renderProductImageCandidates(prefix, urls, primaryUrl, selectImage);
   } catch (error) {
-    console.warn("Product image lookup failed:", error);
-    if (isCurrentLookup()) alert("تعذّر جلب صورة المنتج.");
+    if (isCurrentLookup()) {
+      console.warn("Product image lookup failed:", error);
+      alert("تعذّر جلب صورة المنتج.");
+    }
   } finally {
     clearTimeout(timeout);
-    button.disabled = false;
+    if (productImageLookups.get(prefix) === lookup) button.disabled = false;
   }
 }
 
@@ -2938,6 +3048,7 @@ async function lookupBarcodeOnline(inputElementId = "productBarcode", isModal = 
     }
 
     if (result && result.name) {
+      clearProductImageLookup(prefix);
       const nameInput = document.getElementById(`${prefix}Name`);
       const brandInput = document.getElementById(`${prefix}Brand`);
       const sizeInput = document.getElementById(`${prefix}Size`);
@@ -3700,6 +3811,7 @@ async function captureProductPhoto() {
 }
 
 function clearProductImage(urlInputId, previewImgId, placeholderId) {
+  clearProductImageLookup(urlInputId.startsWith("modalEdit") ? "modalEdit" : "product");
   const urlInput = document.getElementById(urlInputId);
   if (urlInput) urlInput.value = "";
   updateImagePreview(urlInputId, previewImgId, placeholderId);
@@ -3710,6 +3822,7 @@ async function handleImageFileSelected(fileInput, urlInputId, previewImgId, plac
   const file = fileInput.files[0];
 
   const prefix = urlInputId.startsWith("modalEdit") ? "modalEdit" : "product";
+  clearProductImageLookup(prefix);
   const statusEl = document.getElementById(`${prefix}ImageUploadStatus`);
 
   const showUploadStatus = (html, type = "loading") => {
