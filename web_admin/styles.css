@@ -1708,7 +1708,8 @@ tr:hover {
 }
 
 .lookup-status-banner {
-  margin-top: 8px;
+  grid-column: 1 / -1;
+  width: 100%;
   padding: 10px 14px;
   border-radius: 8px;
   font-size: 0.88rem;
@@ -3100,6 +3101,7 @@ input[type="password"]::-ms-clear {
 
 .gallery-action-buttons {
   display: flex;
+  flex-wrap: wrap;
   gap: 8px;
   align-items: center;
 }

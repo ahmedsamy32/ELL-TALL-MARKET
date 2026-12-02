@@ -597,6 +597,7 @@
         <div class="form-grid">
 
           <!-- Unified Barcode Field -->
+          <div id="lookupStatusMain" class="lookup-status-banner hidden full-width"></div>
           <div class="form-group full-width">
             <label for="productBarcode"><i class="fa-solid fa-barcode"></i> رقم الباركود (المحلي / الدولي / المصنع)</label>
             <div class="input-with-action">
@@ -609,17 +610,11 @@
               </button>
             </div>
           </div>
-          <div id="lookupStatusMain" class="lookup-status-banner hidden full-width"></div>
 
           <!-- Product Name -->
           <div class="form-group">
             <label for="productName"><i class="fa-solid fa-tag"></i> اسم السلعة/المنتج</label>
-            <div class="input-with-action">
-              <input type="text" id="productName" placeholder="مثال: جبنة عبور لاند 500 جرام" required>
-              <button type="button" class="btn btn-secondary btn-sm" id="productFetchImageByName" onclick="fetchProductImageByName('add')">
-                <i class="fa-solid fa-wand-magic-sparkles"></i> <span>صورة بالاسم</span>
-              </button>
-            </div>
+            <input type="text" id="productName" placeholder="مثال: جبنة عبور لاند 500 جرام" required>
             <div id="autoFillHints" class="autofill-hints hidden"></div>
           </div>
 
@@ -789,6 +784,9 @@
             <div class="section-sub-header">
               <label><i class="fa-solid fa-images"></i> معرض صور إضافية للمنتج (معرض الصور / Gallery)</label>
               <div class="gallery-action-buttons">
+                <button type="button" class="btn btn-secondary btn-sm" id="productFetchImageByName" onclick="fetchProductImageByName('add')">
+                  <i class="fa-solid fa-wand-magic-sparkles"></i> <span>صورة بالاسم</span>
+                </button>
                 <button type="button" class="btn btn-secondary btn-sm" onclick="triggerGalleryUpload('productGalleryFiles')">
                   <i class="fa-solid fa-cloud-arrow-up"></i> <span>رفع صور متعددة</span>
                 </button>
@@ -799,7 +797,7 @@
             </div>
             <input type="file" id="productGalleryFiles" accept="image/*" multiple class="hidden" onchange="handleGalleryFilesSelected(this, 'product')">
             <div id="productGalleryGrid" class="gallery-grid"></div>
-            <div id="productGalleryStatus" class="image-upload-status hidden"></div>
+            <div id="productGalleryStatus" class="image-upload-status hidden" role="status"></div>
           </div>
 
           <!-- Customer Options & Variants (variant_groups & variants) -->
@@ -1166,6 +1164,7 @@
 
         <div class="form-grid">
           <!-- Unified Barcode Field in Modal -->
+          <div id="lookupStatusModal" class="lookup-status-banner hidden full-width"></div>
           <div class="form-group full-width">
             <label for="modalEditBarcode"><i class="fa-solid fa-barcode"></i> رقم الباركود (المحلي / الدولي / المصنع)</label>
             <div class="input-with-action">
@@ -1178,17 +1177,11 @@
               </button>
             </div>
           </div>
-          <div id="lookupStatusModal" class="lookup-status-banner hidden full-width"></div>
 
           <!-- Product Name -->
           <div class="form-group full-width">
             <label for="modalEditName"><i class="fa-solid fa-tag"></i> اسم السلعة/المنتج</label>
-            <div class="input-with-action">
-              <input type="text" id="modalEditName" placeholder="اسم السلعة…" required>
-              <button type="button" class="btn btn-secondary btn-sm" id="modalEditFetchImageByName" onclick="fetchProductImageByName('edit')">
-                <i class="fa-solid fa-wand-magic-sparkles"></i> <span>صورة بالاسم</span>
-              </button>
-            </div>
+            <input type="text" id="modalEditName" placeholder="اسم السلعة…" required>
           </div>
 
           <!-- Category -->
@@ -1357,6 +1350,9 @@
             <div class="section-sub-header">
               <label><i class="fa-solid fa-images"></i> معرض صور إضافية للمنتج (معرض الصور / Gallery)</label>
               <div class="gallery-action-buttons">
+                <button type="button" class="btn btn-secondary btn-sm" id="modalEditFetchImageByName" onclick="fetchProductImageByName('edit')">
+                  <i class="fa-solid fa-wand-magic-sparkles"></i> <span>صورة بالاسم</span>
+                </button>
                 <button type="button" class="btn btn-secondary btn-sm" onclick="triggerGalleryUpload('modalEditGalleryFiles')">
                   <i class="fa-solid fa-cloud-arrow-up"></i> <span>رفع صور متعددة</span>
                 </button>
@@ -1367,7 +1363,7 @@
             </div>
             <input type="file" id="modalEditGalleryFiles" accept="image/*" multiple class="hidden" onchange="handleGalleryFilesSelected(this, 'modalEdit')">
             <div id="modalEditGalleryGrid" class="gallery-grid"></div>
-            <div id="modalEditGalleryStatus" class="image-upload-status hidden"></div>
+            <div id="modalEditGalleryStatus" class="image-upload-status hidden" role="status"></div>
           </div>
 
           <!-- Customer Options & Variants in Modal -->

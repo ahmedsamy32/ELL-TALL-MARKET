@@ -250,6 +250,8 @@ function showAppUI() {
 function showLoginUI() {
   clearProductImageLookup("product");
   clearProductImageLookup("modalEdit");
+  clearGalleryStatus("product");
+  clearGalleryStatus("modalEdit");
   resetPosSession();
   setAdminSidebar(false);
   window.AdminDashboard?.setSession(null);
@@ -1137,6 +1139,7 @@ function openEditModal(productId) {
   }
 
   clearProductImageLookup("modalEdit");
+  clearGalleryStatus("modalEdit");
   // Populate Categories in modal
   const catSelect = document.getElementById("modalEditCategory");
   if (catSelect) {
@@ -1214,6 +1217,7 @@ function openEditModal(productId) {
 
 function closeEditModal() {
   clearProductImageLookup("modalEdit");
+  clearGalleryStatus("modalEdit");
   barcodeLookupRequests.delete(document.getElementById("modalEditBarcode"));
   const modal = document.getElementById("editProductModal");
   if (modal) modal.classList.remove("active");
@@ -1384,6 +1388,7 @@ async function saveModalEdit() {
 // Cancel Edit Mode in Tab 1
 function cancelEditMode() {
   clearProductImageLookup("product");
+  clearGalleryStatus("product");
   barcodeLookupRequests.delete(document.getElementById("productBarcode"));
   const editingId = document.getElementById("editingProductId");
   if (editingId) editingId.value = "";
@@ -1537,6 +1542,7 @@ function getUnlinkedProductsOptions() {
 
 function populateProductForm(prod, prefix = "product", overrideBarcode = "") {
   clearProductImageLookup(prefix);
+  clearGalleryStatus(prefix);
   const cf = prod.custom_fields || {};
 
   const barcodeInput = document.getElementById(`${prefix}Barcode`);
@@ -2695,12 +2701,13 @@ async function requestGoogleProductLookup(payload, signal) {
 
 const productImageLookups = new Map();
 
-function clearProductImageLookup(prefix) {
+function clearProductImageLookup(prefix, preserveStatus = false) {
   const lookup = productImageLookups.get(prefix);
   if (lookup) {
     productImageLookups.delete(prefix);
     lookup.controller.abort();
     lookup.button.disabled = false;
+    if (!preserveStatus) lookup.status.clear();
   }
 }
 
@@ -2709,11 +2716,12 @@ function lookupImageUrl(value) {
   return /^(?:https?:\/\/|data:image\/)/.test(url) ? url : "";
 }
 
-function getLookupProductImages(product) {
+function getLookupProductImages(product, includeAllCandidates = false) {
   const candidates = Array.isArray(product?.candidate_images) ? product.candidate_images : [];
+  const gallery = includeAllCandidates ? candidates : candidates.slice(1, 1 + MAX_GALLERY_IMAGES);
   return {
     primary: lookupImageUrl(product?.image_url),
-    gallery: candidates.slice(1, 1 + MAX_GALLERY_IMAGES).map(candidate =>
+    gallery: gallery.map(candidate =>
       lookupImageUrl(typeof candidate === "string" ? candidate : candidate?.image_url || candidate?.url)
     ).filter(Boolean)
   };
@@ -2746,8 +2754,9 @@ async function fetchProductImageByName(mode) {
   const userId = currentUser?.id;
 
   clearProductImageLookup(prefix);
+  const status = startGalleryStatus(prefix);
   const controller = new AbortController();
-  const lookup = { controller, button };
+  const lookup = { controller, button, status };
   productImageLookups.set(prefix, lookup);
 
   const isCurrentLookup = () => productImageLookups.get(prefix) === lookup &&
@@ -2762,22 +2771,50 @@ async function fetchProductImageByName(mode) {
 
   const timeout = setTimeout(() => controller.abort(), 15000);
   button.disabled = true;
+  status.show("جارٍ البحث عن صور المنتج…");
   try {
     const product = await requestGoogleProductLookup({ query, brand: productBrand }, controller.signal);
-    if (!isCurrentLookup() || controller.signal.aborted) return;
+    if (!isCurrentLookup() || controller.signal.aborted) {
+      status.clear();
+      return;
+    }
 
-    const { primary, gallery } = getLookupProductImages(product);
-    if (primary) setProductPrimaryImage(prefix, primary, gallery);
-    else if (gallery.length) mergeGalleryImages(prefix, gallery);
-    else alert("لم نجد صورة بهذا الاسم.");
+    const { primary, gallery } = getLookupProductImages(product, true);
+    const images = [...new Set([primary, ...gallery].filter(Boolean))];
+    if (!images.length) {
+      status.show("لم نجد صورًا بهذا الاسم.", "info");
+      return;
+    }
+
+    const previousGallery = new Set(getGalleryUrls(prefix));
+    const hasMainImage = Boolean(initialImage.trim());
+    if (hasMainImage) mergeGalleryImages(prefix, images);
+    else setProductPrimaryImage(prefix, images[0], images.slice(1));
+
+    const updatedGallery = getGalleryUrls(prefix);
+    const addedCount = updatedGallery.filter(url => !previousGallery.has(url)).length;
+    if (!hasMainImage) {
+      const message = addedCount
+        ? `تم تعيين الصورة الرئيسية وإضافة ${addedCount} إلى المعرض.`
+        : "تم تعيين الصورة الرئيسية.";
+      status.show(message, "success");
+    } else if (addedCount) {
+      status.show(`تمت إضافة ${addedCount} إلى معرض الصور.`, "success");
+    } else if (updatedGallery.length === MAX_GALLERY_IMAGES) {
+      status.show("المعرض مكتمل. احذف صورة لإتاحة خانة إضافية.", "info");
+    } else {
+      status.show("الصور المجلوبة موجودة بالفعل.", "info");
+    }
   } catch (error) {
     if (isCurrentLookup()) {
       console.warn("Product image lookup failed:", error);
-      alert("تعذّر جلب صورة المنتج.");
+      status.show("تعذّر جلب صور المنتج.", "error");
+    } else {
+      status.clear();
     }
   } finally {
     clearTimeout(timeout);
-    if (productImageLookups.get(prefix) === lookup) clearProductImageLookup(prefix);
+    if (productImageLookups.get(prefix) === lookup) clearProductImageLookup(prefix, true);
   }
 }
 
@@ -3933,6 +3970,45 @@ function triggerGalleryUpload(inputId) {
   if (el) el.click();
 }
 
+const galleryStatuses = new Map();
+
+function clearGalleryStatus(prefix) {
+  galleryStatuses.get(prefix)?.clear();
+}
+
+function startGalleryStatus(prefix) {
+  clearGalleryStatus(prefix);
+  const element = document.getElementById(`${prefix}GalleryStatus`);
+  let timer;
+  const status = {
+    show(message, type = "loading") {
+      if (!element || galleryStatuses.get(prefix) !== status) return;
+      clearTimeout(timer);
+      const icon = document.createElement("i");
+      const iconName = {
+        loading: "fa-spinner fa-spin",
+        success: "fa-circle-check",
+        info: "fa-circle-info",
+        error: "fa-triangle-exclamation"
+      };
+      icon.className = `fa-solid ${iconName[type]}`;
+      icon.setAttribute("aria-hidden", "true");
+      element.replaceChildren(icon, message);
+      element.className = `image-upload-status ${type}`;
+      element.classList.remove("hidden");
+      if (type !== "loading") timer = setTimeout(status.clear, 5000);
+    },
+    clear() {
+      if (galleryStatuses.get(prefix) !== status) return;
+      galleryStatuses.delete(prefix);
+      clearTimeout(timer);
+      element?.classList.add("hidden");
+    }
+  };
+  galleryStatuses.set(prefix, status);
+  return status;
+}
+
 function getGalleryUrls(prefix) {
   return prefix === "product" ? productGalleryUrls : modalEditGalleryUrls;
 }
@@ -4050,18 +4126,8 @@ async function handleGalleryFilesSelected(fileInput, prefix) {
     return;
   }
 
-  const statusEl = document.getElementById(`${prefix}GalleryStatus`);
-  const showStatus = (msg, type = 'loading') => {
-    if (!statusEl) return;
-    statusEl.innerHTML = msg;
-    statusEl.className = `image-upload-status ${type}`;
-    statusEl.classList.remove("hidden");
-  };
-  const hideStatus = () => {
-    if (statusEl) statusEl.classList.add("hidden");
-  };
-
-  showStatus(`<i class="fa-solid fa-spinner fa-spin"></i> جاري تجهيز ورفع ${files.length} صورة إلى التخزين...`, 'loading');
+  const status = startGalleryStatus(prefix);
+  status.show(`جارٍ تجهيز ورفع ${files.length} صورة إلى التخزين…`);
 
   try {
     const authUser = (await supabaseClient.auth.getUser())?.data?.user;
@@ -4075,7 +4141,7 @@ async function handleGalleryFilesSelected(fileInput, prefix) {
     for (let i = 0; i < files.length; i++) {
       if (getGalleryUrls(prefix) !== list || list.length >= MAX_GALLERY_IMAGES) break;
       const file = files[i];
-      showStatus(`<i class="fa-solid fa-spinner fa-spin"></i> جاري رفع الصورة (${i + 1} من ${files.length})...`, 'loading');
+      status.show(`جارٍ رفع الصورة (${i + 1} من ${files.length})…`);
 
       try {
         const compressedDataUrl = await compressImageFile(file, 1000, 0.82);
@@ -4102,19 +4168,20 @@ async function handleGalleryFilesSelected(fileInput, prefix) {
       }
     }
 
-    if (getGalleryUrls(prefix) !== list) return;
+    if (getGalleryUrls(prefix) !== list) {
+      status.clear();
+      return;
+    }
     mergeGalleryImages(prefix);
 
     if (successCount > 0) {
-      showStatus(`<i class="fa-solid fa-circle-check"></i> تم رفع ${successCount} صورة بنجاح إلى المعرض!`, 'success');
-      setTimeout(hideStatus, 4000);
+      status.show(`تم رفع ${successCount} صورة إلى المعرض.`, "success");
     } else {
-      showStatus(`<i class="fa-solid fa-triangle-exclamation"></i> تعذر رفع الصور. يرجى التأكد من تشغيل صلاحية مدير المتجر في Supabase.`, 'error');
-      setTimeout(hideStatus, 5000);
+      status.show("تعذّر رفع الصور. راجع صلاحية الرفع في Supabase.", "error");
     }
   } catch (err) {
     console.error("Gallery upload error:", err);
-    showStatus(`❌ حدث خطأ أثناء رفع صور المعرض: ${err.message}`, 'error');
+    status.show("حدث خطأ أثناء رفع صور المعرض.", "error");
   } finally {
     fileInput.value = "";
   }
