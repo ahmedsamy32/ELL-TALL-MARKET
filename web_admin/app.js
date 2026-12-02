@@ -12,6 +12,7 @@ let productsList = [];
 let cartItems = [];
 let html5QrCode = null;
 let isAppDataLoading = false;
+const MAX_GALLERY_IMAGES = 3;
 let productGalleryUrls = [];
 let modalEditGalleryUrls = [];
 
@@ -762,10 +763,7 @@ const skuArabicLetters = {
   ف: "F", ق: "Q", ك: "K", ل: "L", م: "M", ن: "N", و: "W", ي: "Y", ى: "Y"
 };
 
-const skuConnectorWords = new Set([
-  "بطعم", "بنكهة", "من", "في", "مع", "بدون", "حجم", "وزن", "عبوة",
-  "of", "with", "by", "the", "and"
-]);
+const skuConnectorPattern = /^(?:بطعم|بنكهة|من|في|مع|بدون|حجم|وزن|عبوة|of|with|by|the|and)$/iu;
 
 const skuUnits = {
   "كيلو جرام": "KG", كيلوجرام: "KG", كجم: "KG", كيلو: "KG", kg: "KG",
@@ -792,12 +790,19 @@ function normalizeSkuText(rawText) {
     .replace(/[\p{M}ـ]/gu, "").replace(/\s+/g, " ").trim();
 }
 
+function transliterateSkuCharacters(text) {
+  return Array.from(text, letter => skuArabicLetters[letter] ?? letter).join("").toUpperCase();
+}
+
 function toAsciiCode(rawText, maxLen = 3) {
   const words = normalizeSkuText(rawText).match(/[\p{L}\p{N}]+/gu) || [];
   const text = words.map(word => word.replace(/^ال/u, ""))
-    .filter(word => !skuConnectorWords.has(word.toLowerCase())).join("");
-  return Array.from(text, letter => skuArabicLetters[letter] ?? letter).join("")
-    .toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, maxLen) || "ITM";
+    .filter(word => !skuConnectorPattern.test(word)).join("");
+  return transliterateSkuCharacters(text).replace(/[^A-Z0-9]/g, "").slice(0, maxLen) || "ITM";
+}
+
+function encodeSkuDecimal(text) {
+  return text.replace(/(\d)[.٫](?=\d)/g, "$1P");
 }
 
 function formatSkuSize(rawSize) {
@@ -805,9 +810,9 @@ function formatSkuSize(rawSize) {
     .replace(/٫/g, ".").replace(/٬/g, "").replace(/×/g, "X");
   if (!/[\p{L}\p{N}]/u.test(size)) return "";
 
-  const converted = size.replace(skuUnitPattern, unit => skuUnits[unit.toLowerCase()]);
+  const converted = encodeSkuDecimal(size.replace(skuUnitPattern, unit => skuUnits[unit.toLowerCase()]));
   const compact = converted.replace(/\s+/g, "").toUpperCase();
-  return /^[A-Z0-9.]+$/.test(compact) ? compact : toAsciiCode(converted, Infinity);
+  return /^[A-Z0-9]+$/.test(compact) ? compact : toAsciiCode(converted, Infinity);
 }
 
 function skuBarcodeDigits(barcode) {
@@ -1318,8 +1323,7 @@ async function saveModalEdit() {
       }
     }
 
-    const allImages = [finalCloudImageUrl, ...modalEditGalleryUrls].filter(Boolean);
-    const uniqueImages = Array.from(new Set(allImages));
+    const uniqueImages = [finalCloudImageUrl, ...getAdditionalGalleryImages(modalEditGalleryUrls, finalCloudImageUrl)].filter(Boolean);
 
     const updatePayload = {
       ...warehouseFields,
@@ -1714,6 +1718,7 @@ function initFormListeners() {
     });
     imageUrlInput.addEventListener("change", () => {
       updateImagePreview("productImageUrl", "productImagePreview", "productImagePlaceholder");
+      mergeGalleryImages("product");
     });
   }
 
@@ -1731,6 +1736,7 @@ function initFormListeners() {
     });
     modalImageUrlInput.addEventListener("change", () => {
       updateImagePreview("modalEditImageUrl", "modalEditImagePreview", "modalEditImagePlaceholder");
+      mergeGalleryImages("modalEdit");
     });
   }
 
@@ -1861,8 +1867,7 @@ async function saveProduct() {
       }
     }
 
-    const allImages = [finalCloudImageUrl, ...productGalleryUrls].filter(Boolean);
-    const uniqueImages = Array.from(new Set(allImages));
+    const uniqueImages = [finalCloudImageUrl, ...getAdditionalGalleryImages(productGalleryUrls, finalCloudImageUrl)].filter(Boolean);
 
     const productPayload = {
       ...warehouseFields,
@@ -2697,7 +2702,6 @@ function clearProductImageLookup(prefix) {
     lookup.controller.abort();
     lookup.button.disabled = false;
   }
-  document.getElementById(`${prefix}CandidateImages`)?.remove();
 }
 
 function lookupImageUrl(value) {
@@ -2705,96 +2709,14 @@ function lookupImageUrl(value) {
   return /^(?:https?:\/\/|data:image\/)/.test(url) ? url : "";
 }
 
-function getLookupImageUrls(product) {
+function getLookupProductImages(product) {
   const candidates = Array.isArray(product?.candidate_images) ? product.candidate_images : [];
-  return [...new Set([lookupImageUrl(product?.image_url), ...candidates.map(candidate =>
-    lookupImageUrl(typeof candidate === "string" ? candidate : candidate?.image_url || candidate?.url)
-  )].filter(Boolean))];
-}
-
-function renderProductImageCandidates(prefix, urls, selectImage, restoreImage) {
-  const preview = document.getElementById(`${prefix}ImagePreviewContainer`);
-  if (!preview || urls.length < 2) return;
-
-  const strip = document.createElement("div");
-  strip.id = `${prefix}CandidateImages`;
-  strip.setAttribute("role", "group");
-  strip.setAttribute("aria-label", "صور بديلة للمنتج");
-  Object.assign(strip.style, {
-    display: "flex",
-    gap: "8px",
-    overflowX: "auto",
-    maxWidth: "320px",
-    padding: "3px",
-    marginBottom: "12px"
-  });
-
-  const candidates = [];
-  let selectedCandidate = null;
-  const markSelected = (candidate) => {
-    selectedCandidate = candidate;
-    for (const option of candidates) {
-      const selected = option === candidate;
-      option.button.setAttribute("aria-pressed", String(selected));
-      option.button.style.borderColor = selected ? "#2563eb" : "transparent";
-    }
+  return {
+    primary: lookupImageUrl(product?.image_url),
+    gallery: candidates.slice(1, 1 + MAX_GALLERY_IMAGES).map(candidate =>
+      lookupImageUrl(typeof candidate === "string" ? candidate : candidate?.image_url || candidate?.url)
+    ).filter(Boolean)
   };
-  const chooseFirstLoaded = () => {
-    if (selectedCandidate || !strip.isConnected) return;
-    const next = candidates.find(candidate => candidate.button.parentElement === strip);
-    if (!next) {
-      strip.remove();
-      restoreImage();
-    } else if (!next.button.disabled && selectImage(next.url, [])) {
-      markSelected(next);
-    }
-  };
-
-  for (const [index, url] of urls.entries()) {
-    const button = document.createElement("button");
-    button.type = "button";
-    button.disabled = true;
-    button.setAttribute("aria-label", `اختيار صورة المنتج ${index + 1}`);
-    button.setAttribute("aria-pressed", "false");
-    Object.assign(button.style, {
-      flex: "0 0 56px",
-      width: "56px",
-      height: "56px",
-      boxSizing: "border-box",
-      padding: "0",
-      border: "2px solid transparent",
-      borderRadius: "6px",
-      background: "#fff",
-      overflow: "hidden",
-      cursor: "pointer"
-    });
-
-    const image = document.createElement("img");
-    image.alt = "";
-    Object.assign(image.style, { display: "block", width: "100%", height: "100%", objectFit: "contain" });
-    const candidate = { url, button, image };
-    candidates.push(candidate);
-
-    image.onload = () => {
-      button.disabled = false;
-      chooseFirstLoaded();
-    };
-    image.onerror = function () {
-      this.parentElement?.remove();
-      if (selectedCandidate === candidate) selectedCandidate = null;
-      chooseFirstLoaded();
-    };
-    button.addEventListener("click", () => {
-      if (!button.disabled && selectImage(url)) markSelected(candidate);
-    });
-    button.append(image);
-    strip.append(button);
-  }
-
-  markSelected(candidates[0]);
-  preview.after(strip);
-  // Load alternatives even when some are outside the strip's scroll viewport.
-  for (const { image, url } of candidates) image.src = url;
 }
 
 async function fetchProductImageByName(mode) {
@@ -2819,8 +2741,7 @@ async function fetchProductImageByName(mode) {
   const query = /^97[89]/.test(barcode) ? `كتاب ${productName}` : productName;
   const imageInput = document.getElementById(`${prefix}ImageUrl`);
   const productIdInput = document.getElementById(isEdit ? "modalEditProductId" : "editingProductId");
-  const previousImage = imageInput.value;
-  let currentImage = previousImage;
+  const initialImage = imageInput.value;
   const productId = productIdInput.value;
   const userId = currentUser?.id;
 
@@ -2829,20 +2750,10 @@ async function fetchProductImageByName(mode) {
   const lookup = { controller, button };
   productImageLookups.set(prefix, lookup);
 
-  const isCurrentProduct = () => productImageLookups.get(prefix) === lookup &&
+  const isCurrentLookup = () => productImageLookups.get(prefix) === lookup &&
     currentUser?.id === userId && productIdInput.value === productId &&
     nameInput.value.trim() === productName && brandInput.value.trim() === productBrand &&
-    readBarcode() === barcode;
-  const isCurrentLookup = () => isCurrentProduct() && imageInput.value === currentImage;
-  const selectImage = (url, extraImages = [currentImage]) => {
-    if (!isCurrentLookup()) {
-      if (productImageLookups.get(prefix) === lookup) clearProductImageLookup(prefix);
-      return false;
-    }
-    setProductPrimaryImage(prefix, url, extraImages);
-    currentImage = imageInput.value;
-    return true;
-  };
+    readBarcode() === barcode && imageInput.value === initialImage;
   const invalidateLookup = () => clearProductImageLookup(prefix);
   for (const field of [nameInput, brandInput, barcodeInput, imageInput]) {
     field.addEventListener("input", invalidateLookup, { signal: controller.signal });
@@ -2855,16 +2766,10 @@ async function fetchProductImageByName(mode) {
     const product = await requestGoogleProductLookup({ query, brand: productBrand }, controller.signal);
     if (!isCurrentLookup() || controller.signal.aborted) return;
 
-    const urls = getLookupImageUrls(product);
-    const [primary, ...gallery] = urls;
-    if (!primary) {
-      alert("لم نجد صورة بهذا الاسم.");
-      return;
-    }
-
-    if (selectImage(primary, gallery)) {
-      renderProductImageCandidates(prefix, urls, selectImage, () => selectImage(previousImage, []));
-    }
+    const { primary, gallery } = getLookupProductImages(product);
+    if (primary) setProductPrimaryImage(prefix, primary, gallery);
+    else if (gallery.length) mergeGalleryImages(prefix, gallery);
+    else alert("لم نجد صورة بهذا الاسم.");
   } catch (error) {
     if (isCurrentLookup()) {
       console.warn("Product image lookup failed:", error);
@@ -2872,7 +2777,7 @@ async function fetchProductImageByName(mode) {
     }
   } finally {
     clearTimeout(timeout);
-    if (productImageLookups.get(prefix) === lookup) button.disabled = false;
+    if (productImageLookups.get(prefix) === lookup) clearProductImageLookup(prefix);
   }
 }
 
@@ -3038,7 +2943,7 @@ async function lookupBarcodeOnline(inputElementId = "productBarcode", isModal = 
     showStatus(`جاري فحص السجل التجاري الدولي للباركود (${barcode})...`, "loading");
 
     let result = null;
-    let imageUrls = [];
+    let lookupImages = { primary: "", gallery: [] };
     try {
       const fetchWithTimeout = (url, ms = 2500) => {
         const controller = new AbortController();
@@ -3053,7 +2958,7 @@ async function lookupBarcodeOnline(inputElementId = "productBarcode", isModal = 
         ]),
         lookupBarcodeFromGoogleEdge(barcode)
       ]);
-      imageUrls = getLookupImageUrls(googleProduct);
+      lookupImages = getLookupProductImages(googleProduct);
       for (const response of offResults) {
         if (response.status !== "fulfilled" || !response.value.ok) continue;
         try {
@@ -3090,9 +2995,11 @@ async function lookupBarcodeOnline(inputElementId = "productBarcode", isModal = 
       return;
     }
 
-    const [primary = lookupImageUrl(result?.imageUrl), ...gallery] = imageUrls;
-    if (primary || result?.name) clearProductImageLookup(prefix);
+    const { gallery } = lookupImages;
+    const primary = lookupImages.primary || lookupImageUrl(result?.imageUrl);
+    if (primary || gallery.length || result?.name) clearProductImageLookup(prefix);
     if (primary) setProductPrimaryImage(prefix, primary, gallery);
+    else if (gallery.length) mergeGalleryImages(prefix, gallery);
 
     if (result?.name) {
       const nameInput = document.getElementById(`${prefix}Name`);
@@ -4030,14 +3937,17 @@ function getGalleryUrls(prefix) {
   return prefix === "product" ? productGalleryUrls : modalEditGalleryUrls;
 }
 
+function getAdditionalGalleryImages(urls, primaryUrl) {
+  const unique = new Set(urls.map(lookupImageUrl).filter(Boolean));
+  unique.delete(lookupImageUrl(primaryUrl));
+  return [...unique].slice(0, MAX_GALLERY_IMAGES);
+}
+
 function mergeGalleryImages(prefix, urls = []) {
   const list = getGalleryUrls(prefix);
-  const primaryUrl = document.getElementById(`${prefix}ImageUrl`)?.value.trim();
-  const unique = new Set([...list, ...urls]
-    .map(url => typeof url === "string" ? url.trim() : "").filter(Boolean));
-  unique.delete(primaryUrl);
-  list.length = 0;
-  for (const url of unique) list.push(url);
+  const primaryUrl = document.getElementById(`${prefix}ImageUrl`)?.value;
+  const images = getAdditionalGalleryImages([...list, ...urls], primaryUrl);
+  list.splice(0, list.length, ...images);
   renderGalleryGrid(prefix);
 }
 
@@ -4049,20 +3959,36 @@ function setProductPrimaryImage(prefix, url, extraImages = []) {
   mergeGalleryImages(prefix, extraImages);
 }
 
+const galleryLimitMessage = `يمكن إضافة ${MAX_GALLERY_IMAGES} صور إضافية كحد أقصى.`;
+
 function promptAddGalleryUrl(prefix) {
+  if (getGalleryUrls(prefix).length >= MAX_GALLERY_IMAGES) {
+    alert(galleryLimitMessage);
+    return;
+  }
+
   const url = lookupImageUrl(prompt("أدخل رابط الصورة الإضافية المباشر (https://...):"));
   if (url.startsWith("http")) mergeGalleryImages(prefix, [url]);
 }
 
-function removeGalleryImage(prefix, index) {
-  getGalleryUrls(prefix).splice(index, 1);
-  renderGalleryGrid(prefix);
+function removeGalleryImage(prefix, url, card) {
+  if (!card?.isConnected) return;
+  const list = getGalleryUrls(prefix);
+  const index = list.indexOf(url);
+  if (index !== -1) list.splice(index, 1);
+  card.remove();
 }
 
 function promoteGalleryImage(prefix, url) {
-  const previous = document.getElementById(`${prefix}ImageUrl`)?.value;
+  const list = getGalleryUrls(prefix);
+  const index = list.indexOf(url);
+  if (index === -1) return;
+
+  const previous = lookupImageUrl(document.getElementById(`${prefix}ImageUrl`)?.value);
+  if (previous && previous !== url) list[index] = previous;
+  else list.splice(index, 1);
   clearProductImageLookup(prefix);
-  setProductPrimaryImage(prefix, url, [previous]);
+  setProductPrimaryImage(prefix, url);
 }
 
 function renderGalleryGrid(prefix) {
@@ -4072,16 +3998,10 @@ function renderGalleryGrid(prefix) {
   const cards = document.createDocumentFragment();
   for (const [index, url] of getGalleryUrls(prefix).entries()) {
     const card = document.createElement("div");
-    card.className = "gallery-thumb-item";
+    card.className = "gallery-thumb-item gallery-item";
 
     const image = document.createElement("img");
     image.alt = `صورة إضافية ${index + 1}`;
-    image.loading = "lazy";
-
-    const unavailable = document.createElement("span");
-    unavailable.textContent = "الصورة غير متاحة";
-    unavailable.className = "text-muted";
-    unavailable.style.cssText = "display:none; padding:6px; font-size:.75rem";
 
     const actions = document.createElement("div");
     actions.style.cssText = "position:absolute; inset-inline:4px; bottom:4px; display:flex; gap:4px; align-items:center";
@@ -4102,34 +4022,33 @@ function renderGalleryGrid(prefix) {
     remove.style.cssText = "position:static; flex:0 0 24px";
     remove.textContent = "×";
     remove.setAttribute("aria-label", "حذف هذه الصورة");
-    remove.addEventListener("click", () => {
-      if (card.isConnected) removeGalleryImage(prefix, index);
-    });
+    remove.addEventListener("click", () => removeGalleryImage(prefix, url, card));
 
     image.onload = () => { promote.disabled = false; };
-    image.onerror = () => {
-      image.style.display = "none";
-      unavailable.style.display = "block";
-      promote.disabled = true;
+    image.onerror = function () {
+      removeGalleryImage(prefix, url, this.closest(".gallery-item"));
     };
-    const safeUrl = lookupImageUrl(url);
-    if (safeUrl) {
-      image.addEventListener("click", () => openFullImage(safeUrl));
-      image.src = safeUrl;
-    } else {
-      image.onerror();
-    }
+    image.addEventListener("click", () => openFullImage(url));
+    image.src = url;
 
     actions.append(promote, remove);
-    card.append(image, unavailable, actions);
+    card.append(image, actions);
     cards.append(card);
   }
   grid.replaceChildren(cards);
 }
 
 async function handleGalleryFilesSelected(fileInput, prefix) {
-  const files = Array.from(fileInput.files || []);
-  if (files.length === 0) return;
+  const selectedFiles = Array.from(fileInput.files || []);
+  if (selectedFiles.length === 0) return;
+
+  const list = getGalleryUrls(prefix);
+  const files = selectedFiles.slice(0, Math.max(0, MAX_GALLERY_IMAGES - list.length));
+  if (files.length < selectedFiles.length) alert(galleryLimitMessage);
+  if (files.length === 0) {
+    fileInput.value = "";
+    return;
+  }
 
   const statusEl = document.getElementById(`${prefix}GalleryStatus`);
   const showStatus = (msg, type = 'loading') => {
@@ -4151,10 +4070,10 @@ async function handleGalleryFilesSelected(fileInput, prefix) {
     const supplierSelect = document.getElementById(isModal ? "modalEditSupplier" : "productSupplier");
     const storeId = (supplierSelect && supplierSelect.value) ? supplierSelect.value : (suppliers[0]?.id || 'default');
 
-    const list = prefix === "product" ? productGalleryUrls : modalEditGalleryUrls;
     let successCount = 0;
 
     for (let i = 0; i < files.length; i++) {
+      if (getGalleryUrls(prefix) !== list || list.length >= MAX_GALLERY_IMAGES) break;
       const file = files[i];
       showStatus(`<i class="fa-solid fa-spinner fa-spin"></i> جاري رفع الصورة (${i + 1} من ${files.length})...`, 'loading');
 
@@ -4170,8 +4089,9 @@ async function handleGalleryFilesSelected(fileInput, prefix) {
 
         if (!uploadErr && uploadData) {
           const { data: publicData } = supabaseClient.storage.from("products").getPublicUrl(filePath);
-          if (publicData && publicData.publicUrl) {
-            list.push(publicData.publicUrl);
+          const url = lookupImageUrl(publicData?.publicUrl);
+          if (url && getGalleryUrls(prefix) === list && list.length < MAX_GALLERY_IMAGES && !list.includes(url)) {
+            list.push(url);
             successCount++;
           }
         } else {
@@ -4182,6 +4102,7 @@ async function handleGalleryFilesSelected(fileInput, prefix) {
       }
     }
 
+    if (getGalleryUrls(prefix) !== list) return;
     mergeGalleryImages(prefix);
 
     if (successCount > 0) {
@@ -4540,17 +4461,18 @@ function formatVariantOptionCode(rawValue) {
   const value = normalizeSkuText(rawValue).replace(/^(?:مقاس|size)\s+/iu, "")
     .replace(/٫/g, ".").replace(/٬/g, "");
   const measurement = value.match(skuMeasurementPattern);
-  if (measurement) return measurement[1] + skuUnits[measurement[2].toLowerCase()];
+  if (measurement) return encodeSkuDecimal(measurement[1]) + skuUnits[measurement[2].toLowerCase()];
 
   // Keep complete numeric sizes and hex colors that already have a standard representation.
-  if (/^\d+\.\d+$/.test(value)) return value;
+  if (/^\d+\.\d+$/.test(value)) return encodeSkuDecimal(value);
   const fullCode = /^(?:[sml]|x+s|x+l|\d+xl|\d+|#(?:[0-9a-f]{3}|[0-9a-f]{6}|[0-9a-f]{8}))$/i.test(value);
   return toAsciiCode(value, fullCode ? value.length : 3);
 }
 
 function buildVariantChildSku(baseSku, selectedOptions, usedSkus = new Set(), nextSuffixByBase = new Map()) {
   const optionCodes = selectedOptions.map(option => formatVariantOptionCode(option?.value ?? option));
-  const base = [baseSku.trim() || "VAR", ...optionCodes].join("-");
+  const asciiBase = transliterateSkuCharacters(encodeSkuDecimal(normalizeSkuText(baseSku))).replace(/[^A-Z0-9-]/g, "");
+  const base = [asciiBase || "VAR", ...optionCodes].join("-");
   const baseKey = base.toUpperCase();
   let sku = base;
   let key = baseKey;
