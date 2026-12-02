@@ -1175,8 +1175,8 @@ function openEditModal(productId) {
   updateImagePreview("modalEditImageUrl", "modalEditImagePreview", "modalEditImagePlaceholder");
 
   // Populate Gallery
-  modalEditGalleryUrls = Array.isArray(p.image_urls) ? p.image_urls.filter(u => u && u !== p.image_url) : [];
-  renderGalleryGrid("modalEdit");
+  modalEditGalleryUrls = Array.isArray(p.image_urls) ? [...p.image_urls] : [];
+  mergeGalleryImages("modalEdit");
 
   // Populate Customer Options (Variant Groups / Custom Fields)
   const modalSpecs = document.getElementById("modalEditSpecsContainer");
@@ -1209,6 +1209,7 @@ function openEditModal(productId) {
 
 function closeEditModal() {
   clearProductImageLookup("modalEdit");
+  barcodeLookupRequests.delete(document.getElementById("modalEditBarcode"));
   const modal = document.getElementById("editProductModal");
   if (modal) modal.classList.remove("active");
 }
@@ -1379,6 +1380,7 @@ async function saveModalEdit() {
 // Cancel Edit Mode in Tab 1
 function cancelEditMode() {
   clearProductImageLookup("product");
+  barcodeLookupRequests.delete(document.getElementById("productBarcode"));
   const editingId = document.getElementById("editingProductId");
   if (editingId) editingId.value = "";
 
@@ -1577,13 +1579,13 @@ function populateProductForm(prod, prefix = "product", overrideBarcode = "") {
   updateImagePreview(`${prefix}ImageUrl`, `${prefix}ImagePreview`, `${prefix}ImagePlaceholder`);
 
   // Populate Gallery
-  const galleryList = Array.isArray(prod.image_urls) ? prod.image_urls.filter(u => u && u !== prod.image_url) : [];
+  const galleryList = Array.isArray(prod.image_urls) ? prod.image_urls : [];
   if (prefix === "product") {
     productGalleryUrls = [...galleryList];
   } else {
     modalEditGalleryUrls = [...galleryList];
   }
-  renderGalleryGrid(prefix);
+  mergeGalleryImages(prefix);
 
   // Populate Customer Options (Variant Groups / Custom Fields)
   const specsCont = document.getElementById(`${prefix}SpecsContainer`);
@@ -2656,11 +2658,15 @@ function parseUpcItemDbData(item) {
 
 // Lookup barcode via Supabase Edge Function (Google Shopping / Google Egypt)
 async function lookupBarcodeFromGoogleEdge(barcode) {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 15000);
   try {
-    return await requestGoogleProductLookup({ barcode });
+    return await requestGoogleProductLookup({ barcode }, controller.signal);
   } catch (err) {
     console.warn("Google Edge lookup error:", err);
     return null;
+  } finally {
+    clearTimeout(timeout);
   }
 }
 
@@ -2699,7 +2705,14 @@ function lookupImageUrl(value) {
   return /^(?:https?:\/\/|data:image\/)/.test(url) ? url : "";
 }
 
-function renderProductImageCandidates(prefix, urls, primaryUrl, selectImage) {
+function getLookupImageUrls(product) {
+  const candidates = Array.isArray(product?.candidate_images) ? product.candidate_images : [];
+  return [...new Set([lookupImageUrl(product?.image_url), ...candidates.map(candidate =>
+    lookupImageUrl(typeof candidate === "string" ? candidate : candidate?.image_url || candidate?.url)
+  )].filter(Boolean))];
+}
+
+function renderProductImageCandidates(prefix, urls, selectImage, restoreImage) {
   const preview = document.getElementById(`${prefix}ImagePreviewContainer`);
   if (!preview || urls.length < 2) return;
 
@@ -2716,15 +2729,33 @@ function renderProductImageCandidates(prefix, urls, primaryUrl, selectImage) {
     marginBottom: "12px"
   });
 
-  const setSelected = (candidate, selected) => {
-    candidate.setAttribute("aria-pressed", String(selected));
-    candidate.style.borderColor = selected ? "#2563eb" : "transparent";
+  const candidates = [];
+  let selectedCandidate = null;
+  const markSelected = (candidate) => {
+    selectedCandidate = candidate;
+    for (const option of candidates) {
+      const selected = option === candidate;
+      option.button.setAttribute("aria-pressed", String(selected));
+      option.button.style.borderColor = selected ? "#2563eb" : "transparent";
+    }
+  };
+  const chooseFirstLoaded = () => {
+    if (selectedCandidate || !strip.isConnected) return;
+    const next = candidates.find(candidate => candidate.button.parentElement === strip);
+    if (!next) {
+      strip.remove();
+      restoreImage();
+    } else if (!next.button.disabled && selectImage(next.url, [])) {
+      markSelected(next);
+    }
   };
 
-  for (const [index, url] of [...new Set([primaryUrl, ...urls])].entries()) {
+  for (const [index, url] of urls.entries()) {
     const button = document.createElement("button");
     button.type = "button";
+    button.disabled = true;
     button.setAttribute("aria-label", `اختيار صورة المنتج ${index + 1}`);
+    button.setAttribute("aria-pressed", "false");
     Object.assign(button.style, {
       flex: "0 0 56px",
       width: "56px",
@@ -2739,21 +2770,31 @@ function renderProductImageCandidates(prefix, urls, primaryUrl, selectImage) {
     });
 
     const image = document.createElement("img");
-    image.src = url;
     image.alt = "";
-    image.loading = "lazy";
     Object.assign(image.style, { display: "block", width: "100%", height: "100%", objectFit: "contain" });
-    button.append(image);
+    const candidate = { url, button, image };
+    candidates.push(candidate);
 
-    setSelected(button, url === primaryUrl);
+    image.onload = () => {
+      button.disabled = false;
+      chooseFirstLoaded();
+    };
+    image.onerror = function () {
+      this.parentElement?.remove();
+      if (selectedCandidate === candidate) selectedCandidate = null;
+      chooseFirstLoaded();
+    };
     button.addEventListener("click", () => {
-      if (!selectImage(url)) return;
-      for (const candidate of strip.children) setSelected(candidate, candidate === button);
+      if (!button.disabled && selectImage(url)) markSelected(candidate);
     });
+    button.append(image);
     strip.append(button);
   }
 
+  markSelected(candidates[0]);
   preview.after(strip);
+  // Load alternatives even when some are outside the strip's scroll viewport.
+  for (const { image, url } of candidates) image.src = url;
 }
 
 async function fetchProductImageByName(mode) {
@@ -2778,7 +2819,8 @@ async function fetchProductImageByName(mode) {
   const query = /^97[89]/.test(barcode) ? `كتاب ${productName}` : productName;
   const imageInput = document.getElementById(`${prefix}ImageUrl`);
   const productIdInput = document.getElementById(isEdit ? "modalEditProductId" : "editingProductId");
-  const initialImage = imageInput.value;
+  const previousImage = imageInput.value;
+  let currentImage = previousImage;
   const productId = productIdInput.value;
   const userId = currentUser?.id;
 
@@ -2791,14 +2833,14 @@ async function fetchProductImageByName(mode) {
     currentUser?.id === userId && productIdInput.value === productId &&
     nameInput.value.trim() === productName && brandInput.value.trim() === productBrand &&
     readBarcode() === barcode;
-  const isCurrentLookup = () => isCurrentProduct() && imageInput.value === initialImage;
-  const selectImage = (url) => {
-    if (!isCurrentProduct()) {
+  const isCurrentLookup = () => isCurrentProduct() && imageInput.value === currentImage;
+  const selectImage = (url, extraImages = [currentImage]) => {
+    if (!isCurrentLookup()) {
       if (productImageLookups.get(prefix) === lookup) clearProductImageLookup(prefix);
       return false;
     }
-    imageInput.value = url;
-    updateImagePreview(imageInput.id, `${prefix}ImagePreview`, `${prefix}ImagePlaceholder`);
+    setProductPrimaryImage(prefix, url, extraImages);
+    currentImage = imageInput.value;
     return true;
   };
   const invalidateLookup = () => clearProductImageLookup(prefix);
@@ -2813,17 +2855,16 @@ async function fetchProductImageByName(mode) {
     const product = await requestGoogleProductLookup({ query, brand: productBrand }, controller.signal);
     if (!isCurrentLookup() || controller.signal.aborted) return;
 
-    const candidates = Array.isArray(product?.candidate_images) ? product.candidate_images : [];
-    const urls = [...new Set(candidates.map(candidate =>
-      lookupImageUrl(typeof candidate === "string" ? candidate : candidate?.image_url || candidate?.url)
-    ).filter(Boolean))];
-    const primaryUrl = lookupImageUrl(product?.image_url) || urls[0];
-    if (!primaryUrl) {
+    const urls = getLookupImageUrls(product);
+    const [primary, ...gallery] = urls;
+    if (!primary) {
       alert("لم نجد صورة بهذا الاسم.");
       return;
     }
 
-    if (selectImage(primaryUrl)) renderProductImageCandidates(prefix, urls, primaryUrl, selectImage);
+    if (selectImage(primary, gallery)) {
+      renderProductImageCandidates(prefix, urls, selectImage, () => selectImage(previousImage, []));
+    }
   } catch (error) {
     if (isCurrentLookup()) {
       console.warn("Product image lookup failed:", error);
@@ -2910,7 +2951,11 @@ async function lookupBarcodeOnline(inputElementId = "productBarcode", isModal = 
   const request = Symbol();
   barcodeLookupRequests.set(inputEl, request);
   const isLatestLookup = () => barcodeLookupRequests.get(inputEl) === request;
-  const isCurrentLookup = () => isLatestLookup() && cleanBarcode(inputEl.value) === barcode;
+  const productIdInput = document.getElementById(isModal ? "modalEditProductId" : "editingProductId");
+  const productId = productIdInput?.value;
+  const userId = currentUser?.id;
+  const isCurrentLookup = () => isLatestLookup() && cleanBarcode(inputEl.value) === barcode &&
+    currentUser?.id === userId && productIdInput?.value === productId;
   const categorySelect = document.getElementById(`${prefix}Category`);
   const initialCategory = categorySelect?.value;
 
@@ -2993,6 +3038,7 @@ async function lookupBarcodeOnline(inputElementId = "productBarcode", isModal = 
     showStatus(`جاري فحص السجل التجاري الدولي للباركود (${barcode})...`, "loading");
 
     let result = null;
+    let imageUrls = [];
     try {
       const fetchWithTimeout = (url, ms = 2500) => {
         const controller = new AbortController();
@@ -3000,11 +3046,14 @@ async function lookupBarcodeOnline(inputElementId = "productBarcode", isModal = 
         return fetch(url, { signal: controller.signal }).finally(() => clearTimeout(t));
       };
 
-      // محاولة 1: Open Food Facts (العالمي + مصر)
-      const offResults = await Promise.allSettled([
-        fetchWithTimeout(`https://world.openfoodfacts.org/api/v0/product/${encodeURIComponent(barcode)}.json`),
-        fetchWithTimeout(`https://eg.openfoodfacts.org/api/v0/product/${encodeURIComponent(barcode)}.json`)
+      const [offResults, googleProduct] = await Promise.all([
+        Promise.allSettled([
+          fetchWithTimeout(`https://world.openfoodfacts.org/api/v0/product/${encodeURIComponent(barcode)}.json`),
+          fetchWithTimeout(`https://eg.openfoodfacts.org/api/v0/product/${encodeURIComponent(barcode)}.json`)
+        ]),
+        lookupBarcodeFromGoogleEdge(barcode)
       ]);
+      imageUrls = getLookupImageUrls(googleProduct);
       for (const response of offResults) {
         if (response.status !== "fulfilled" || !response.value.ok) continue;
         try {
@@ -3022,22 +3071,16 @@ async function lookupBarcodeOnline(inputElementId = "productBarcode", isModal = 
         return;
       }
 
-      // محاولة 2: Google Edge Function (احتياطي للمنتجات المصرية والدولية عبر Supabase)
-      // يُستدعى إذا لم يُعثر على اسم المنتج أو كانت صورته فارغة
-      if (!result || !result.name || !result.imageUrl) {
-        showStatus(`جاري البحث في قاعدة البيانات الدولية (${barcode})...`, "loading");
-        const googleProduct = await lookupBarcodeFromGoogleEdge(barcode);
-        if (googleProduct) {
-          result = {
-            name:        result?.name        || googleProduct.name        || "",
-            brand:       result?.brand       || googleProduct.brand       || "",
-            size:        result?.size        || googleProduct.size        || "",
-            country:     result?.country     || googleProduct.country     || "",
-            imageUrl:    result?.imageUrl    || googleProduct.image_url   || "",
-            description: result?.description || googleProduct.description || "",
-            categoryHint: result?.categoryHint || "",
-          };
-        }
+      if (googleProduct) {
+        result = {
+          name:        result?.name        || googleProduct.name        || "",
+          brand:       result?.brand       || googleProduct.brand       || "",
+          size:        result?.size        || googleProduct.size        || "",
+          country:     result?.country     || googleProduct.country     || "",
+          imageUrl:    result?.imageUrl    || "",
+          description: result?.description || googleProduct.description || "",
+          categoryHint: result?.categoryHint || "",
+        };
       }
     } catch (e) {
       console.warn("Online barcode lookup error:", e);
@@ -3047,22 +3090,20 @@ async function lookupBarcodeOnline(inputElementId = "productBarcode", isModal = 
       return;
     }
 
-    if (result && result.name) {
-      clearProductImageLookup(prefix);
+    const [primary = lookupImageUrl(result?.imageUrl), ...gallery] = imageUrls;
+    if (primary || result?.name) clearProductImageLookup(prefix);
+    if (primary) setProductPrimaryImage(prefix, primary, gallery);
+
+    if (result?.name) {
       const nameInput = document.getElementById(`${prefix}Name`);
       const brandInput = document.getElementById(`${prefix}Brand`);
       const sizeInput = document.getElementById(`${prefix}Size`);
-      const imageInput = document.getElementById(`${prefix}ImageUrl`);
       const descInput = document.getElementById(`${prefix}Description`);
       const originInput = document.getElementById(`${prefix}Origin`);
 
       if (nameInput) nameInput.value = result.name;
       if (brandInput && result.brand) brandInput.value = result.brand;
       if (sizeInput && result.size) sizeInput.value = result.size;
-      if (imageInput && result.imageUrl) {
-        imageInput.value = result.imageUrl;
-        updateImagePreview(`${prefix}ImageUrl`, `${prefix}ImagePreview`, `${prefix}ImagePlaceholder`);
-      }
       if (originInput && result.country) originInput.value = result.country;
       if (descInput && result.description) descInput.value = result.description;
       autoSelectProductSubCategory(result.name, result.description, result.brand, prefix);
@@ -3985,34 +4026,105 @@ function triggerGalleryUpload(inputId) {
   if (el) el.click();
 }
 
+function getGalleryUrls(prefix) {
+  return prefix === "product" ? productGalleryUrls : modalEditGalleryUrls;
+}
+
+function mergeGalleryImages(prefix, urls = []) {
+  const list = getGalleryUrls(prefix);
+  const primaryUrl = document.getElementById(`${prefix}ImageUrl`)?.value.trim();
+  const unique = new Set([...list, ...urls]
+    .map(url => typeof url === "string" ? url.trim() : "").filter(Boolean));
+  unique.delete(primaryUrl);
+  list.length = 0;
+  for (const url of unique) list.push(url);
+  renderGalleryGrid(prefix);
+}
+
+function setProductPrimaryImage(prefix, url, extraImages = []) {
+  const input = document.getElementById(`${prefix}ImageUrl`);
+  if (!input) return;
+  input.value = url;
+  updateImagePreview(input.id, `${prefix}ImagePreview`, `${prefix}ImagePlaceholder`);
+  mergeGalleryImages(prefix, extraImages);
+}
+
 function promptAddGalleryUrl(prefix) {
-  const url = prompt("أدخل رابط الصورة الإضافية المباشر (https://...):");
-  if (url && url.trim().startsWith("http")) {
-    const list = prefix === "product" ? productGalleryUrls : modalEditGalleryUrls;
-    list.push(url.trim());
-    renderGalleryGrid(prefix);
-  }
+  const url = lookupImageUrl(prompt("أدخل رابط الصورة الإضافية المباشر (https://...):"));
+  if (url.startsWith("http")) mergeGalleryImages(prefix, [url]);
 }
 
 function removeGalleryImage(prefix, index) {
-  const list = prefix === "product" ? productGalleryUrls : modalEditGalleryUrls;
-  list.splice(index, 1);
+  getGalleryUrls(prefix).splice(index, 1);
   renderGalleryGrid(prefix);
+}
+
+function promoteGalleryImage(prefix, url) {
+  const previous = document.getElementById(`${prefix}ImageUrl`)?.value;
+  clearProductImageLookup(prefix);
+  setProductPrimaryImage(prefix, url, [previous]);
 }
 
 function renderGalleryGrid(prefix) {
   const grid = document.getElementById(`${prefix}GalleryGrid`);
   if (!grid) return;
-  const list = prefix === "product" ? productGalleryUrls : modalEditGalleryUrls;
-  grid.innerHTML = list.map((url, idx) => `
-    <div class="gallery-thumb-item">
-      <img src="${url}" alt="صورة إضافية ${idx + 1}" onclick="window.open('${url}', '_blank')">
-      <span class="gallery-thumb-badge">${idx + 1}</span>
-      <button type="button" class="gallery-thumb-delete" onclick="removeGalleryImage('${prefix}', ${idx})" title="حذف هذه الصورة">
-        <i class="fa-solid fa-xmark"></i>
-      </button>
-    </div>
-  `).join("");
+
+  const cards = document.createDocumentFragment();
+  for (const [index, url] of getGalleryUrls(prefix).entries()) {
+    const card = document.createElement("div");
+    card.className = "gallery-thumb-item";
+
+    const image = document.createElement("img");
+    image.alt = `صورة إضافية ${index + 1}`;
+    image.loading = "lazy";
+
+    const unavailable = document.createElement("span");
+    unavailable.textContent = "الصورة غير متاحة";
+    unavailable.className = "text-muted";
+    unavailable.style.cssText = "display:none; padding:6px; font-size:.75rem";
+
+    const actions = document.createElement("div");
+    actions.style.cssText = "position:absolute; inset-inline:4px; bottom:4px; display:flex; gap:4px; align-items:center";
+
+    const promote = document.createElement("button");
+    promote.type = "button";
+    promote.disabled = true;
+    promote.className = "btn btn-primary btn-sm";
+    promote.textContent = "تعيين كرئيسية";
+    promote.style.cssText = "flex:1; min-width:0; padding:4px 3px; font-size:.7rem; line-height:1.1; white-space:normal";
+    promote.addEventListener("click", () => {
+      if (!promote.disabled && card.isConnected) promoteGalleryImage(prefix, url);
+    });
+
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.className = "gallery-thumb-delete";
+    remove.style.cssText = "position:static; flex:0 0 24px";
+    remove.textContent = "×";
+    remove.setAttribute("aria-label", "حذف هذه الصورة");
+    remove.addEventListener("click", () => {
+      if (card.isConnected) removeGalleryImage(prefix, index);
+    });
+
+    image.onload = () => { promote.disabled = false; };
+    image.onerror = () => {
+      image.style.display = "none";
+      unavailable.style.display = "block";
+      promote.disabled = true;
+    };
+    const safeUrl = lookupImageUrl(url);
+    if (safeUrl) {
+      image.addEventListener("click", () => openFullImage(safeUrl));
+      image.src = safeUrl;
+    } else {
+      image.onerror();
+    }
+
+    actions.append(promote, remove);
+    card.append(image, unavailable, actions);
+    cards.append(card);
+  }
+  grid.replaceChildren(cards);
 }
 
 async function handleGalleryFilesSelected(fileInput, prefix) {
@@ -4070,7 +4182,7 @@ async function handleGalleryFilesSelected(fileInput, prefix) {
       }
     }
 
-    renderGalleryGrid(prefix);
+    mergeGalleryImages(prefix);
 
     if (successCount > 0) {
       showStatus(`<i class="fa-solid fa-circle-check"></i> تم رفع ${successCount} صورة بنجاح إلى المعرض!`, 'success');
@@ -5504,16 +5616,34 @@ async function fetchRealProductImageByBarcode(barcode, productName = '') {
   return null;
 }
 
-/**
- * Scan products missing image_url, fetch real image_front_url
- * by barcode (or product name fallback) from Open Food Facts, and update Supabase.
- */
+async function fetchMissingImageFromGoogle(payload) {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 15000);
+  try {
+    const product = await requestGoogleProductLookup(payload, controller.signal);
+    const url = lookupImageUrl(product?.image_url);
+    return url.startsWith("http") ? url : "";
+  } catch (error) {
+    console.warn("Missing product image lookup failed:", error);
+    return "";
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
 async function fetchMissingProductImages() {
-  const candidates = productsList.filter(p => {
-    const hasImg = p.image_url && String(p.image_url).trim() !== '';
-    const code = cleanBarcode(p.barcode || p.custom_fields?.international_barcode || '');
-    const hasName = p.name && String(p.name).trim().length >= 3;
-    return !hasImg && ((code && !isLocalBarcode(code)) || hasName);
+  const btn = document.getElementById('btnFetchMissingImages');
+  if (btn?.disabled) return;
+
+  const candidates = productsList.flatMap(item => {
+    if (String(item.image_url ?? "").trim()) return [];
+    const fields = item.custom_fields || {};
+    const barcode = [item.barcode, fields.international_barcode]
+      .map(value => normalizeArabicDigits(cleanBarcode(value)))
+      .find(code => /^\d{8,}$/.test(code) && !isLocalBarcode(code));
+    const query = String(item.name ?? "").trim();
+    const brand = String(fields.brand ?? "").trim() || String(item.brand ?? "").trim();
+    return barcode || query ? [{ item, barcode, query, brand }] : [];
   });
 
   if (candidates.length === 0) {
@@ -5525,7 +5655,6 @@ async function fetchMissingProductImages() {
     return;
   }
 
-  const btn = document.getElementById('btnFetchMissingImages');
   const progressArea = document.getElementById('missingImagesProgressArea');
   const progressBar = document.getElementById('missingImagesProgressBar');
   const progressText = document.getElementById('missingImagesProgressText');
@@ -5540,25 +5669,26 @@ async function fetchMissingProductImages() {
   let updatedCount = 0;
   let processed = 0;
 
-  for (const p of candidates) {
-    const code = cleanBarcode(p.barcode || p.custom_fields?.international_barcode || '');
-    const foundUrl = await fetchRealProductImageByBarcode(code, p.name || '');
+  for (const { item, barcode, query, brand } of candidates) {
+    let foundUrl = barcode ? await fetchMissingImageFromGoogle({ barcode }) : "";
+    if (!foundUrl && query) foundUrl = await fetchMissingImageFromGoogle({ query, brand });
 
-    if (foundUrl) {
-      const { error: updErr } = await supabaseClient
-        .from('products')
-        .update({
-          image_url: foundUrl,
-          image_urls: [foundUrl]
-        })
-        .eq('id', p.id);
+    if (foundUrl && !String(item.image_url ?? "").trim()) {
+      try {
+        const { error } = await supabaseClient
+          .from('products')
+          .update({
+            image_url: foundUrl,
+            image_urls: [foundUrl]
+          })
+          .eq('id', item.id);
+        if (error) throw error;
 
-      if (!updErr) {
-        p.image_url = foundUrl;
-        p.image_urls = [foundUrl];
+        item.image_url = foundUrl;
+        item.image_urls = [foundUrl];
         updatedCount++;
-      } else {
-        console.error('Error updating missing image for product:', p.id, updErr.message);
+      } catch (error) {
+        console.error('Error updating missing image for product:', item.id, error);
       }
     }
 
