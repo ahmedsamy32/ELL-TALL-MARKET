@@ -351,6 +351,7 @@ class ProductProvider with ChangeNotifier {
       }
 
       final response = await query
+          .order('is_featured', ascending: false)
           .order('created_at', ascending: false)
           .limit(10);
 

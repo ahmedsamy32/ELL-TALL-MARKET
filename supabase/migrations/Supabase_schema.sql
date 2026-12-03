@@ -1,7 +1,7 @@
 -- ==========================================
 -- 📦 ELL TALL MARKET - Complete Database Schema
 -- ==========================================
--- Version: 3.0 (Consolidated & Migrated: 2026-01-29)
+-- Version: 3.1 (includes migrations through 2026-12-03)
 -- 
 -- 🎯 ONE FILE - COMPLETE SETUP
 -- This single file contains EVERYTHING needed:
@@ -22,10 +22,9 @@
 -- ✨ All policies are idempotent (safe to re-run)
 -- 
 -- 🚀 Usage:
--- 1. Open Supabase SQL Editor
--- 2. Copy this entire file
--- 3. Paste and Run
--- 4. Done! Everything is ready 🎉
+-- Run once in the SQL Editor of a new Supabase project.
+-- The cleanup below drops application tables in public and their data.
+-- For existing projects, use the versioned migrations separately.
 -- 
 -- 📍 Path Conventions:
 -- stores:     {userId}/stores/{storeId}/{logo|cover}.{ext}
@@ -43,8 +42,18 @@ DO $$
 DECLARE
     r RECORD;
 BEGIN
-    -- Drop all tables in correct dependency order
-    FOR r IN (SELECT tablename FROM pg_tables WHERE schemaname = 'public' ORDER BY tablename) LOOP
+    -- Drop application tables and preserve tables owned by extensions.
+    FOR r IN (
+        SELECT c.relname AS tablename
+        FROM pg_class AS c
+        JOIN pg_namespace AS n ON n.oid = c.relnamespace
+        WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p')
+          AND NOT EXISTS (
+              SELECT 1 FROM pg_depend AS d
+              WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'e'
+          )
+        ORDER BY c.relname
+    ) LOOP
         EXECUTE 'DROP TABLE IF EXISTS public.' || quote_ident(r.tablename) || ' CASCADE';
     END LOOP;
 
@@ -463,6 +472,9 @@ CREATE POLICY "merchants_delete_policy" ON public.merchants
     )
   );
 
+-- PostGIS is required before the first GEOGRAPHY column.
+CREATE EXTENSION IF NOT EXISTS postgis;
+
 CREATE TABLE public.stores (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   merchant_id UUID REFERENCES public.merchants(id) ON DELETE CASCADE NOT NULL,
@@ -778,6 +790,7 @@ CREATE TABLE public.products (
   store_id UUID REFERENCES public.stores(id) ON DELETE CASCADE NOT NULL,
   name TEXT NOT NULL,
   description TEXT,
+  barcode TEXT,
   price DECIMAL(10,2) NOT NULL CHECK (price >= 0),
   compare_price DECIMAL(10,2),
   cost_price DECIMAL(10,2),
@@ -3202,56 +3215,85 @@ CREATE POLICY "stores_public_read" ON storage.objects
 FOR SELECT TO public
 USING (bucket_id = 'stores');
 
--- 4️⃣ PRODUCTS Bucket - سياسات محسّنة مع التحقق من الملكية
--- Path pattern: {userId}/products/{storeId}/{productId}.ext
+-- >>> Source: fix_storage_products_policy.sql
+-- ============================================================================
+-- 🛠️ إصلاح سياسات التخزين (Storage RLS) لسلة المنتجات (products bucket)
+-- حل مشكلة: new row violates row-level security policy
+-- وحل مشكلة: index row requires 63592 bytes, maximum size is 8191
+-- ============================================================================
+
+-- 1. التأكد من وجود سلة المنتجات وضبطها كـ Public
+INSERT INTO storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
+VALUES (
+  'products',
+  'products',
+  true,
+  10485760, -- 10MB
+  ARRAY['image/jpeg', 'image/png', 'image/webp', 'image/gif']
+)
+ON CONFLICT (id) DO UPDATE SET
+  public = true,
+  file_size_limit = 10485760,
+  allowed_mime_types = ARRAY['image/jpeg', 'image/png', 'image/webp', 'image/gif'];
+
+-- 2. إتاحة قراءة الصور لجميع المستخدمين والزوار
+DROP POLICY IF EXISTS "products_public_read" ON storage.objects;
+CREATE POLICY "products_public_read" ON storage.objects
+FOR SELECT TO public
+USING (bucket_id = 'products');
+
+-- 3. السماح برفع الصور للمسؤولين (Admins) والتجار أصحاب المتاجر والمستخدمين المعتمدين
+DROP POLICY IF EXISTS "products_owner_insert" ON storage.objects;
 CREATE POLICY "products_owner_insert" ON storage.objects
 FOR INSERT TO authenticated
 WITH CHECK (
   bucket_id = 'products'
-  AND (storage.foldername(name))[1] = auth.uid()::text
-  AND EXISTS (
-    SELECT 1 FROM public.stores s
-    WHERE s.merchant_id = auth.uid()
-      AND storage.objects.name LIKE '%/products/' || s.id::text || '/%'
+  AND (
+    -- أ) الأدمن أو مدير النظام مسموح له الرفع لأي متجر
+    public.is_admin()
+    OR
+    -- ب) التاجر صاحب المتجر
+    EXISTS (
+      SELECT 1 FROM public.stores s
+      WHERE s.merchant_id = auth.uid()
+        AND storage.objects.name LIKE '%/' || s.id::text || '/%'
+    )
+    OR
+    -- ج) أي مستخدم موثق يرفع في مجلده الخاص
+    (storage.foldername(name))[1] = auth.uid()::text
   )
 );
 
+-- 4. السماح بالتعديل (Update)
+DROP POLICY IF EXISTS "products_owner_update" ON storage.objects;
 CREATE POLICY "products_owner_update" ON storage.objects
 FOR UPDATE TO authenticated
 USING (
   bucket_id = 'products'
-  AND (storage.foldername(name))[1] = auth.uid()::text
-  AND EXISTS (
-    SELECT 1 FROM public.stores s
-    WHERE s.merchant_id = auth.uid()
-      AND storage.objects.name LIKE '%/products/' || s.id::text || '/%'
+  AND (
+    public.is_admin()
+    OR (storage.foldername(name))[1] = auth.uid()::text
   )
 )
 WITH CHECK (
   bucket_id = 'products'
-  AND (storage.foldername(name))[1] = auth.uid()::text
-  AND EXISTS (
-    SELECT 1 FROM public.stores s
-    WHERE s.merchant_id = auth.uid()
-      AND storage.objects.name LIKE '%/products/' || s.id::text || '/%'
+  AND (
+    public.is_admin()
+    OR (storage.foldername(name))[1] = auth.uid()::text
   )
 );
 
+-- 5. السماح بالحذف (Delete)
+DROP POLICY IF EXISTS "products_owner_delete" ON storage.objects;
 CREATE POLICY "products_owner_delete" ON storage.objects
 FOR DELETE TO authenticated
 USING (
   bucket_id = 'products'
-  AND (storage.foldername(name))[1] = auth.uid()::text
-  AND EXISTS (
-    SELECT 1 FROM public.stores s
-    WHERE s.merchant_id = auth.uid()
-      AND storage.objects.name LIKE '%/products/' || s.id::text || '/%'
+  AND (
+    public.is_admin()
+    OR (storage.foldername(name))[1] = auth.uid()::text
   )
 );
-
-CREATE POLICY "products_public_read" ON storage.objects
-FOR SELECT TO public
-USING (bucket_id = 'products');
 
 -- 5️⃣ AVATARS Bucket - صور المستخدمين الشخصية
 CREATE POLICY "avatars_owner_insert" ON storage.objects
@@ -3435,7 +3477,6 @@ USING (bucket_id = 'categories');
 -- 1. Enable Required Extensions
 CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
 CREATE EXTENSION IF NOT EXISTS "pg_net";
-CREATE EXTENSION IF NOT EXISTS "postgis";
 
 -- ============================================================================
 -- 📍 POSTGIS SPATIAL FUNCTIONS & SEARCH
@@ -3655,8 +3696,6 @@ USING (
 -- ============================================================================
 -- 🗺️ MAP SYSTEM (PostGIS)
 -- ============================================================================
-
-CREATE EXTENSION IF NOT EXISTS postgis;
 
 -- Helper function for updated_at
 CREATE OR REPLACE FUNCTION public.set_updated_at()
@@ -7095,6 +7134,1783 @@ UPDATE public.app_settings SET
   multi_store_delivery_fee_enabled = COALESCE((SELECT setting_value = 'true' FROM public.settings WHERE setting_key = 'multi_store_delivery_fee_enabled'), TRUE);
 
 -- ============================================================================
--- ✅ END OF CONSOLIDATED SCHEMA
+-- Versioned migrations (in dependency order)
 -- ============================================================================
 
+-- >>> Source: 20261128122642_warehouse_pos_sales_and_product_fields.sql
+ALTER TABLE public.products
+  ADD COLUMN IF NOT EXISTS sku text,
+  ADD COLUMN IF NOT EXISTS expiry_date date,
+  ADD COLUMN IF NOT EXISTS unit text DEFAULT 'قطعة',
+  ADD COLUMN IF NOT EXISTS pack_size integer DEFAULT 1;
+
+CREATE TABLE IF NOT EXISTS public.pos_sales (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  invoice_number text NOT NULL,
+  items jsonb NOT NULL DEFAULT '[]'::jsonb,
+  total_amount numeric(12, 2) NOT NULL DEFAULT 0,
+  status text NOT NULL DEFAULT 'completed',
+  returned_amount numeric(12, 2) NOT NULL DEFAULT 0,
+  return_reason text,
+  cashier_email text,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+ALTER TABLE public.pos_sales
+  ADD COLUMN IF NOT EXISTS cashier_id uuid,
+  ADD COLUMN IF NOT EXISTS request_id uuid,
+  ADD COLUMN IF NOT EXISTS returned_at timestamptz,
+  ADD COLUMN IF NOT EXISTS sale_date date GENERATED ALWAYS AS ((created_at AT TIME ZONE 'Africa/Cairo')::date) STORED,
+  ADD COLUMN IF NOT EXISTS return_date date GENERATED ALWAYS AS ((returned_at AT TIME ZONE 'Africa/Cairo')::date) STORED;
+
+CREATE UNIQUE INDEX IF NOT EXISTS pos_sales_invoice_number_idx ON public.pos_sales (invoice_number);
+CREATE UNIQUE INDEX IF NOT EXISTS pos_sales_request_id_idx ON public.pos_sales (request_id) WHERE request_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS pos_sales_sale_date_idx ON public.pos_sales (sale_date, created_at DESC);
+CREATE INDEX IF NOT EXISTS pos_sales_return_date_idx ON public.pos_sales (return_date) WHERE return_date IS NOT NULL;
+
+ALTER TABLE public.pos_sales ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON TABLE public.pos_sales FROM PUBLIC, anon, authenticated;
+GRANT SELECT ON TABLE public.pos_sales TO authenticated;
+
+CREATE POLICY "Warehouse admins read POS sales" ON public.pos_sales
+  FOR SELECT TO authenticated USING ((SELECT public.is_admin()));
+
+CREATE SCHEMA IF NOT EXISTS warehouse_pos;
+REVOKE ALL ON SCHEMA warehouse_pos FROM PUBLIC;
+GRANT USAGE ON SCHEMA warehouse_pos TO authenticated;
+
+CREATE TABLE warehouse_pos.invoice_counters (
+  sale_date date PRIMARY KEY,
+  last_number integer NOT NULL CHECK (last_number BETWEEN 1 AND 9999)
+);
+
+INSERT INTO warehouse_pos.invoice_counters (sale_date, last_number)
+SELECT sale_date, max(right(invoice_number, 4)::integer)
+FROM public.pos_sales
+WHERE invoice_number ~ '^INV-[0-9]{8}-[0-9]{4}$'
+  AND substring(invoice_number from 5 for 8) = to_char(sale_date, 'YYYYMMDD')
+  AND right(invoice_number, 4) <> '0000'
+GROUP BY sale_date;
+
+CREATE FUNCTION warehouse_pos.checkout(p_items jsonb, p_request_id uuid)
+RETURNS public.pos_sales
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+DECLARE
+  cashier uuid := auth.uid();
+  sale public.pos_sales;
+  product public.products;
+  line record;
+  sold_items jsonb := '[]'::jsonb;
+  line_total numeric;
+  sale_total numeric := 0;
+  remaining integer;
+  sold_at timestamptz;
+  cairo_date date;
+  invoice_sequence integer;
+BEGIN
+  IF cashier IS NULL OR public.is_admin() IS DISTINCT FROM true THEN
+    RAISE EXCEPTION USING ERRCODE = '42501', MESSAGE = 'حفظ الفاتورة متاح للأدمن فقط.';
+  END IF;
+  IF p_request_id IS NULL THEN
+    RAISE EXCEPTION USING ERRCODE = '22023', MESSAGE = 'معرّف طلب الفاتورة مطلوب.';
+  END IF;
+
+  -- A repeated network request must retrieve the original invoice without touching stock.
+  PERFORM pg_advisory_xact_lock(hashtextextended(p_request_id::text, 0));
+  SELECT * INTO sale FROM public.pos_sales WHERE request_id = p_request_id;
+  IF FOUND THEN
+    IF sale.cashier_id IS DISTINCT FROM cashier THEN
+      RAISE EXCEPTION USING ERRCODE = '42501', MESSAGE = 'معرّف الفاتورة تابع لكاشير آخر.';
+    END IF;
+    RETURN sale;
+  END IF;
+
+  IF jsonb_typeof(p_items) IS DISTINCT FROM 'array' THEN
+    RAISE EXCEPTION USING ERRCODE = '22023', MESSAGE = 'أصناف الفاتورة غير صالحة.';
+  END IF;
+  IF jsonb_array_length(p_items) = 0 OR EXISTS (
+    SELECT 1 FROM jsonb_array_elements(p_items) AS input(item)
+    WHERE coalesce(item->>'product_id', '') !~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+       OR coalesce(item->>'quantity', '') !~ '^[1-9][0-9]{0,9}$'
+  ) THEN
+    RAISE EXCEPTION USING ERRCODE = '22023', MESSAGE = 'الفاتورة فارغة أو تحتوي على صنف أو كمية غير صالحة.';
+  END IF;
+
+  -- Lock products in the same order for sales and returns.
+  FOR line IN
+    SELECT (item->>'product_id')::uuid AS product_id, sum((item->>'quantity')::bigint) AS quantity
+    FROM jsonb_array_elements(p_items) AS input(item)
+    GROUP BY 1 ORDER BY 1
+  LOOP
+    SELECT * INTO product FROM public.products WHERE id = line.product_id FOR UPDATE;
+    IF NOT FOUND THEN
+      RAISE EXCEPTION USING ERRCODE = '22023', MESSAGE = 'أحد أصناف الفاتورة غير موجود بالمخزون.';
+    END IF;
+    IF line.quantity > coalesce(product.stock_quantity, 0) THEN
+      RAISE EXCEPTION USING ERRCODE = '22023',
+        MESSAGE = format('الكمية المتاحة من «%s» لا تكفي لإتمام البيع.', product.name);
+    END IF;
+    IF product.price < 0 OR product.price::text IN ('NaN', 'Infinity', '-Infinity') THEN
+      RAISE EXCEPTION USING ERRCODE = '22023', MESSAGE = format('سعر «%s» غير صالح.', product.name);
+    END IF;
+
+    line_total := round(product.price * line.quantity, 2);
+    sale_total := sale_total + line_total;
+    sold_items := sold_items || jsonb_build_array(jsonb_build_object(
+      'product_id', product.id, 'name', product.name, 'barcode', product.barcode, 'sku', product.sku,
+      'unit', coalesce(nullif(product.unit, ''), 'قطعة'), 'pack_size', greatest(1, product.pack_size),
+      'quantity', line.quantity, 'price', product.price, 'line_total', line_total
+    ));
+
+    remaining := product.stock_quantity - line.quantity;
+    UPDATE public.products SET stock_quantity = remaining, in_stock = remaining > 0, updated_at = now()
+    WHERE id = product.id;
+  END LOOP;
+
+  sold_at := clock_timestamp();
+  cairo_date := (sold_at AT TIME ZONE 'Africa/Cairo')::date;
+  INSERT INTO warehouse_pos.invoice_counters AS counters (sale_date, last_number)
+  VALUES (cairo_date, 1)
+  ON CONFLICT (sale_date) DO UPDATE SET last_number = counters.last_number + 1
+  WHERE counters.last_number < 9999
+  RETURNING last_number INTO invoice_sequence;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION USING ERRCODE = '22023', MESSAGE = 'تم الوصول إلى الحد الأقصى لأرقام فواتير اليوم.';
+  END IF;
+
+  INSERT INTO public.pos_sales (invoice_number, items, total_amount, cashier_email, cashier_id, request_id, created_at)
+  VALUES ('INV-' || to_char(cairo_date, 'YYYYMMDD') || '-' || lpad(invoice_sequence::text, 4, '0'),
+    sold_items, sale_total, (SELECT email FROM auth.users WHERE id = cashier), cashier, p_request_id, sold_at)
+  RETURNING * INTO sale;
+
+  RETURN sale;
+END;
+$$;
+
+CREATE FUNCTION warehouse_pos.refund(p_sale_id uuid)
+RETURNS public.pos_sales
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+DECLARE
+  sale public.pos_sales;
+  line record;
+BEGIN
+  IF auth.uid() IS NULL OR public.is_admin() IS DISTINCT FROM true THEN
+    RAISE EXCEPTION USING ERRCODE = '42501', MESSAGE = 'عمل المرتجع متاح للأدمن فقط.';
+  END IF;
+
+  SELECT * INTO sale FROM public.pos_sales WHERE id = p_sale_id FOR UPDATE;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION USING ERRCODE = '22023', MESSAGE = 'الفاتورة المطلوبة غير موجودة.';
+  END IF;
+  IF sale.status = 'returned' THEN
+    RETURN sale;
+  END IF;
+  IF sale.status <> 'completed' OR jsonb_typeof(sale.items) IS DISTINCT FROM 'array' THEN
+    RAISE EXCEPTION USING ERRCODE = '22023', MESSAGE = 'حالة الفاتورة أو بياناتها لا تسمح بإجراء المرتجع.';
+  END IF;
+  IF jsonb_array_length(sale.items) = 0 OR EXISTS (
+    SELECT 1 FROM jsonb_array_elements(sale.items) AS input(item)
+    WHERE coalesce(item->>'product_id', '') !~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+       OR coalesce(item->>'quantity', '') !~ '^[1-9][0-9]{0,9}$'
+  ) THEN
+    RAISE EXCEPTION USING ERRCODE = '22023', MESSAGE = 'أصناف الفاتورة غير صالحة لإعادتها إلى المخزون.';
+  END IF;
+
+  FOR line IN
+    SELECT (item->>'product_id')::uuid AS product_id, sum((item->>'quantity')::bigint) AS quantity
+    FROM jsonb_array_elements(sale.items) AS input(item)
+    GROUP BY 1 ORDER BY 1
+  LOOP
+    UPDATE public.products
+    SET stock_quantity = coalesce(stock_quantity, 0) + line.quantity, in_stock = true, updated_at = now()
+    WHERE id = line.product_id;
+    IF NOT FOUND THEN
+      RAISE EXCEPTION USING ERRCODE = '22023', MESSAGE = 'تعذّر المرتجع لأن أحد أصناف الفاتورة لم يعد موجودًا في المخزون.';
+    END IF;
+  END LOOP;
+
+  UPDATE public.pos_sales
+  SET status = 'returned', returned_amount = total_amount, returned_at = clock_timestamp()
+  WHERE id = sale.id
+  RETURNING * INTO sale;
+
+  RETURN sale;
+END;
+$$;
+
+CREATE FUNCTION public.checkout_pos_sale(p_items jsonb, p_request_id uuid)
+RETURNS public.pos_sales LANGUAGE sql SECURITY INVOKER SET search_path = ''
+AS $$ SELECT warehouse_pos.checkout(p_items, p_request_id) $$;
+
+CREATE FUNCTION public.return_pos_sale(p_sale_id uuid)
+RETURNS public.pos_sales LANGUAGE sql SECURITY INVOKER SET search_path = ''
+AS $$ SELECT warehouse_pos.refund(p_sale_id) $$;
+
+REVOKE ALL ON FUNCTION warehouse_pos.checkout(jsonb, uuid), warehouse_pos.refund(uuid),
+  public.checkout_pos_sale(jsonb, uuid), public.return_pos_sale(uuid) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION warehouse_pos.checkout(jsonb, uuid), warehouse_pos.refund(uuid),
+  public.checkout_pos_sale(jsonb, uuid), public.return_pos_sale(uuid) TO authenticated;
+
+-- >>> Source: 20261128122949_resolve_bulk_store_section.sql
+CREATE SCHEMA IF NOT EXISTS warehouse_import;
+REVOKE ALL ON SCHEMA warehouse_import FROM PUBLIC;
+GRANT USAGE ON SCHEMA warehouse_import TO authenticated;
+
+CREATE FUNCTION warehouse_import.normalize_section_name(p_name text)
+RETURNS text
+LANGUAGE sql IMMUTABLE STRICT
+SET search_path = ''
+AS $$
+  SELECT btrim(regexp_replace(
+    translate(regexp_replace(lower(normalize(p_name, NFKD)),
+      U&'[\0300-\036f\0610-\061a\064b-\065f\0670\06d6-\06ed\08d3-\08ffـ]', '', 'g'), 'ىة', 'يه'),
+    '[[:space:]]+', ' ', 'g'))
+$$;
+
+CREATE FUNCTION warehouse_import.resolve_section(p_store_id uuid, p_name text)
+RETURNS uuid
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+DECLARE
+  section_name text := btrim(regexp_replace(p_name, '[[:space:]]+', ' ', 'g'));
+  normalized_name text := warehouse_import.normalize_section_name(section_name);
+  section_id uuid;
+BEGIN
+  IF auth.uid() IS NULL OR public.is_admin() IS DISTINCT FROM true THEN
+    RAISE EXCEPTION USING ERRCODE = '42501', MESSAGE = 'إنشاء أقسام الاستيراد متاح للأدمن فقط.';
+  END IF;
+
+  IF normalized_name IS NULL OR normalized_name = '' THEN
+    RAISE EXCEPTION USING ERRCODE = '22023', MESSAGE = 'اسم الفئة الفرعية مطلوب.';
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM public.stores WHERE id = p_store_id) THEN
+    RAISE EXCEPTION USING ERRCODE = '22023', MESSAGE = 'المتجر المختار غير موجود.';
+  END IF;
+
+  -- Imports for the same store must look up and create sections one at a time.
+  PERFORM pg_advisory_xact_lock(hashtextextended(p_store_id::text, 3412982));
+
+  SELECT sections.id INTO section_id
+  FROM public.store_sections AS sections
+  WHERE sections.store_id = p_store_id
+    AND warehouse_import.normalize_section_name(sections.name) = normalized_name
+  ORDER BY sections.display_order, sections.id
+  LIMIT 1;
+  IF FOUND THEN
+    RETURN section_id;
+  END IF;
+
+  INSERT INTO public.store_sections (store_id, name, display_order, is_active)
+  SELECT p_store_id, section_name, greatest(coalesce(max(display_order), 0), 0) + 1, true
+  FROM public.store_sections
+  WHERE store_id = p_store_id
+  RETURNING id INTO section_id;
+
+  RETURN section_id;
+END;
+$$;
+
+CREATE FUNCTION public.resolve_bulk_store_section(p_store_id uuid, p_name text)
+RETURNS uuid
+LANGUAGE sql SECURITY INVOKER
+SET search_path = ''
+AS $$ SELECT warehouse_import.resolve_section(p_store_id, p_name) $$;
+
+REVOKE ALL ON FUNCTION warehouse_import.normalize_section_name(text),
+  warehouse_import.resolve_section(uuid, text), public.resolve_bulk_store_section(uuid, text)
+  FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION warehouse_import.resolve_section(uuid, text),
+  public.resolve_bulk_store_section(uuid, text) TO authenticated;
+
+-- >>> Source: 20261129112805_admin_orders_and_delivery.sql
+ALTER TABLE public.delivery_companies
+  ADD COLUMN IF NOT EXISTS is_active boolean NOT NULL DEFAULT true,
+  ADD COLUMN IF NOT EXISTS commission_rate numeric(5,2) NOT NULL DEFAULT 0
+    CHECK (commission_rate BETWEEN 0 AND 100);
+
+ALTER TABLE public.delivery_zone_pricing
+  ADD COLUMN IF NOT EXISTS minimum_order_amount numeric(12,2) NOT NULL DEFAULT 0
+    CHECK (minimum_order_amount >= 0);
+
+ALTER TABLE public.orders
+  ADD COLUMN IF NOT EXISTS delivery_company_id uuid REFERENCES public.delivery_companies(id) ON DELETE SET NULL;
+
+CREATE INDEX IF NOT EXISTS orders_delivery_company_id_idx
+  ON public.orders (delivery_company_id) WHERE delivery_company_id IS NOT NULL;
+
+CREATE POLICY "Warehouse administrators read captain earnings" ON public.captain_earnings
+  FOR SELECT TO authenticated USING ((SELECT public.is_admin()));
+
+CREATE POLICY "Delivery offices access their assigned orders" ON public.orders AS RESTRICTIVE
+  FOR ALL TO authenticated
+  USING (
+    delivery_company_id IS NULL
+    OR NOT EXISTS (SELECT 1 FROM public.profiles WHERE id = (SELECT auth.uid()) AND role = 'delivery_company_admin')
+    OR EXISTS (SELECT 1 FROM public.delivery_companies WHERE id = orders.delivery_company_id AND admin_id = (SELECT auth.uid()))
+  );
+
+CREATE SCHEMA IF NOT EXISTS admin_delivery;
+REVOKE ALL ON SCHEMA admin_delivery FROM PUBLIC;
+GRANT USAGE ON SCHEMA admin_delivery TO authenticated;
+
+CREATE FUNCTION admin_delivery.guard_company_assignment()
+RETURNS trigger LANGUAGE plpgsql SECURITY INVOKER SET search_path = ''
+AS $$
+BEGIN
+  IF current_user IN ('anon', 'authenticated') AND
+     (TG_OP = 'INSERT' AND NEW.delivery_company_id IS NOT NULL
+      OR TG_OP = 'UPDATE' AND NEW.delivery_company_id IS DISTINCT FROM OLD.delivery_company_id)
+     AND public.is_admin() IS DISTINCT FROM true
+  THEN
+    RAISE EXCEPTION USING ERRCODE = '42501', MESSAGE = 'إسناد الطلب إلى شركة من صلاحيات الأدمن.';
+  END IF;
+  RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER guard_admin_delivery_company
+BEFORE INSERT OR UPDATE OF delivery_company_id ON public.orders
+FOR EACH ROW EXECUTE FUNCTION admin_delivery.guard_company_assignment();
+
+CREATE FUNCTION admin_delivery.location_key(label text)
+RETURNS text LANGUAGE sql IMMUTABLE STRICT SET search_path = ''
+AS $$
+  SELECT btrim(translate(regexp_replace(lower(normalize(label, NFKD)), U&'[\0300-\036f\064b-\065fـ]', '', 'g'), 'ىة', 'يه'))
+$$;
+
+CREATE FUNCTION admin_delivery.manage_order(
+  p_order_id uuid, p_expected_updated_at timestamptz, p_status public.order_status_enum,
+  p_captain_id uuid, p_company_id uuid
+) RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path = ''
+AS $$
+DECLARE
+  selected public.orders;
+  captain public.captains;
+  company public.delivery_companies;
+  group_ids uuid[];
+  changed_at timestamptz := now();
+BEGIN
+  IF auth.uid() IS NULL OR public.is_admin() IS DISTINCT FROM true THEN
+    RAISE EXCEPTION USING ERRCODE = '42501', MESSAGE = 'إدارة الطلبات متاحة للأدمن فقط.';
+  END IF;
+  IF num_nonnulls(p_status, p_captain_id, p_company_id) <> 1 THEN
+    RAISE EXCEPTION USING ERRCODE = '22023', MESSAGE = 'اختر إجراء واحدًا للطلب.';
+  END IF;
+
+  SELECT * INTO selected FROM public.orders WHERE id = p_order_id;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION USING ERRCODE = '22023', MESSAGE = 'الطلب غير موجود.';
+  END IF;
+
+  IF p_status IS NULL THEN
+    SELECT array_agg(locked.id) INTO group_ids FROM (
+      SELECT id FROM public.orders WHERE id = p_order_id OR order_group_id = selected.order_group_id
+      ORDER BY id FOR UPDATE
+    ) AS locked;
+  END IF;
+  SELECT * INTO selected FROM public.orders WHERE id = p_order_id FOR UPDATE;
+  IF NOT FOUND OR selected.updated_at IS DISTINCT FROM p_expected_updated_at THEN
+    RAISE EXCEPTION USING ERRCODE = '40001', MESSAGE = 'تغيّر الطلب. حدّث القائمة وأعد المحاولة.';
+  END IF;
+
+  IF p_status IS NOT NULL THEN
+    IF p_status = selected.status THEN RETURN; END IF;
+    UPDATE public.orders SET
+      status = p_status,
+      payment_status = CASE WHEN p_status = 'delivered' THEN 'paid' ELSE payment_status END,
+      accepted_at = CASE WHEN p_status = 'confirmed' THEN coalesce(accepted_at, changed_at) ELSE accepted_at END,
+      prepared_at = CASE WHEN p_status = 'ready' THEN coalesce(prepared_at, changed_at) ELSE prepared_at END,
+      picked_up_at = CASE WHEN p_status = 'picked_up' THEN coalesce(picked_up_at, changed_at) ELSE picked_up_at END,
+      delivered_at = CASE WHEN p_status = 'delivered' THEN changed_at ELSE delivered_at END,
+      cancelled_at = CASE WHEN p_status = 'cancelled' THEN changed_at ELSE cancelled_at END,
+      updated_at = changed_at
+    WHERE id = p_order_id;
+    IF p_status IN ('delivered', 'cancelled') AND selected.captain_id IS NOT NULL THEN
+      PERFORM 1 FROM public.captains WHERE id = selected.captain_id FOR UPDATE;
+      UPDATE public.captains SET status = 'online', is_available = true, last_available_at = changed_at
+      WHERE id = selected.captain_id AND is_online = true AND status = 'busy'
+        AND NOT EXISTS (
+          SELECT 1 FROM public.orders WHERE captain_id = selected.captain_id
+            AND status NOT IN ('delivered', 'cancelled')
+        );
+    END IF;
+    RETURN;
+  END IF;
+
+  IF EXISTS (SELECT 1 FROM public.orders WHERE id = ANY(group_ids)
+      AND (status NOT IN ('pending', 'ready') OR captain_id IS NOT NULL)) THEN
+    RAISE EXCEPTION USING ERRCODE = '22023', MESSAGE = 'الإسناد متاح للطلبات الجاهزة أو قيد الانتظار وغير المسندة لكابتن.';
+  END IF;
+
+  IF p_company_id IS NOT NULL THEN
+    SELECT * INTO company FROM public.delivery_companies
+    WHERE id = p_company_id AND is_active AND admin_id IS NOT NULL FOR UPDATE;
+    IF NOT FOUND THEN
+      RAISE EXCEPTION USING ERRCODE = '22023', MESSAGE = 'اختر شركة توصيل مفعّلة مرتبطة بحساب مسؤول.';
+    END IF;
+    IF EXISTS (
+      SELECT 1 FROM public.orders AS o JOIN public.stores AS s ON s.id = o.store_id
+      WHERE o.id = ANY(group_ids) AND (
+        s.delivery_mode IS DISTINCT FROM 'app'
+        OR admin_delivery.location_key(s.city) IS DISTINCT FROM admin_delivery.location_key(company.city)
+        OR strpos(admin_delivery.location_key(o.delivery_address), admin_delivery.location_key(company.city)) = 0
+        OR (nullif(btrim(company.governorate), '') IS NOT NULL AND (
+          admin_delivery.location_key(s.governorate) IS DISTINCT FROM admin_delivery.location_key(company.governorate)
+          OR strpos(admin_delivery.location_key(o.delivery_address), admin_delivery.location_key(company.governorate)) = 0
+        ))
+      )
+    ) THEN
+      RAISE EXCEPTION USING ERRCODE = '22023', MESSAGE = 'الشركة المختارة لا تغطي مدينة الطلب أو المحافظة، أو أن المتجر لا يستخدم توصيل التطبيق.';
+    END IF;
+    UPDATE public.orders SET delivery_company_id = p_company_id WHERE id = ANY(group_ids);
+    RETURN;
+  END IF;
+
+  SELECT * INTO captain FROM public.captains
+  WHERE id = p_captain_id AND is_active AND is_online AND is_available
+    AND status <> 'busy' AND (is_verified OR verification_status = 'approved')
+  FOR UPDATE;
+  IF NOT FOUND OR EXISTS (
+    SELECT 1 FROM public.orders WHERE captain_id = p_captain_id AND status NOT IN ('delivered', 'cancelled')
+  ) THEN
+    RAISE EXCEPTION USING ERRCODE = '22023', MESSAGE = 'الكابتن غير متاح الآن أو لديه طلب نشط.';
+  END IF;
+  IF EXISTS (
+    SELECT 1 FROM public.orders WHERE id = ANY(group_ids) AND delivery_company_id IS NOT NULL
+      AND delivery_company_id IS DISTINCT FROM captain.delivery_company_id
+  ) THEN
+    RAISE EXCEPTION USING ERRCODE = '22023', MESSAGE = 'اختر كابتنًا تابعًا للشركة المسند إليها الطلب.';
+  END IF;
+  UPDATE public.orders SET captain_id = p_captain_id,
+    delivery_company_id = coalesce(delivery_company_id, captain.delivery_company_id)
+  WHERE id = ANY(group_ids);
+  UPDATE public.captains SET status = 'busy', is_available = false, last_available_at = changed_at
+  WHERE id = p_captain_id;
+END;
+$$;
+
+CREATE FUNCTION public.admin_manage_delivery_order(
+  p_order_id uuid, p_expected_updated_at timestamptz, p_status public.order_status_enum DEFAULT NULL,
+  p_captain_id uuid DEFAULT NULL, p_company_id uuid DEFAULT NULL
+) RETURNS void LANGUAGE sql SECURITY INVOKER SET search_path = ''
+AS $$ SELECT admin_delivery.manage_order(p_order_id, p_expected_updated_at, p_status, p_captain_id, p_company_id) $$;
+
+REVOKE ALL ON FUNCTION admin_delivery.guard_company_assignment(), admin_delivery.location_key(text),
+  admin_delivery.manage_order(uuid, timestamptz, public.order_status_enum, uuid, uuid),
+  public.admin_manage_delivery_order(uuid, timestamptz, public.order_status_enum, uuid, uuid)
+  FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION admin_delivery.manage_order(uuid, timestamptz, public.order_status_enum, uuid, uuid),
+  public.admin_manage_delivery_order(uuid, timestamptz, public.order_status_enum, uuid, uuid) TO authenticated;
+
+-- >>> Source: 20261129113239_guard_delivery_company_terms.sql
+CREATE FUNCTION admin_delivery.guard_company_terms()
+RETURNS trigger LANGUAGE plpgsql SECURITY INVOKER SET search_path = ''
+AS $$
+BEGIN
+  IF current_user IN ('anon', 'authenticated') AND public.is_admin() IS DISTINCT FROM true THEN
+    IF TG_OP = 'INSERT' THEN
+      IF NEW.commission_rate IS DISTINCT FROM 0 OR NEW.is_active IS DISTINCT FROM true THEN
+        RAISE EXCEPTION USING ERRCODE = '42501', MESSAGE = 'تحديد عمولة الشركة وحالتها من صلاحيات الأدمن.';
+      END IF;
+    ELSIF (NEW.commission_rate, NEW.is_active) IS DISTINCT FROM (OLD.commission_rate, OLD.is_active) THEN
+      RAISE EXCEPTION USING ERRCODE = '42501', MESSAGE = 'تعديل عمولة الشركة أو حالتها من صلاحيات الأدمن.';
+    END IF;
+  END IF;
+  RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER guard_admin_delivery_company_terms
+BEFORE INSERT OR UPDATE OF commission_rate, is_active ON public.delivery_companies
+FOR EACH ROW EXECUTE FUNCTION admin_delivery.guard_company_terms();
+
+CREATE FUNCTION admin_delivery.guard_company_captain()
+RETURNS trigger LANGUAGE plpgsql SECURITY INVOKER SET search_path = ''
+AS $$
+BEGIN
+  IF NEW.captain_id IS NULL OR NEW.captain_id IS NOT DISTINCT FROM OLD.captain_id THEN
+    RETURN NEW;
+  END IF;
+
+  IF EXISTS (
+    SELECT 1 FROM public.captains AS captain
+    JOIN public.delivery_companies AS company ON company.id = captain.delivery_company_id
+    WHERE captain.id = NEW.captain_id AND NOT company.is_active
+  ) THEN
+    RAISE EXCEPTION USING ERRCODE = '22023', MESSAGE = 'شركة الكابتن معطّلة.';
+  END IF;
+
+  IF current_user = 'authenticated' AND EXISTS (
+    SELECT 1 FROM public.profiles WHERE id = auth.uid() AND role = 'delivery_company_admin'
+  ) AND NOT EXISTS (
+    SELECT 1 FROM public.captains AS captain
+    JOIN public.delivery_companies AS company ON company.id = captain.delivery_company_id
+    WHERE captain.id = NEW.captain_id AND company.admin_id = auth.uid() AND company.is_active
+      AND (NEW.delivery_company_id IS NULL OR NEW.delivery_company_id = company.id)
+  ) THEN
+    RAISE EXCEPTION USING ERRCODE = '42501', MESSAGE = 'مسؤول الشركة يمكنه إسناد الطلب لكابتن من شركته فقط.';
+  END IF;
+  RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER guard_admin_delivery_company_captain
+BEFORE UPDATE OF captain_id ON public.orders
+FOR EACH ROW EXECUTE FUNCTION admin_delivery.guard_company_captain();
+
+REVOKE ALL ON FUNCTION admin_delivery.guard_company_terms(), admin_delivery.guard_company_captain()
+FROM PUBLIC, anon, authenticated;
+
+-- >>> Source: 20261129120232_admin_catalog_finance.sql
+ALTER TABLE public.products
+  ADD COLUMN IF NOT EXISTS review_status text NOT NULL DEFAULT 'approved'
+    CHECK (review_status IN ('pending', 'approved', 'rejected')),
+  ADD COLUMN IF NOT EXISTS is_featured boolean NOT NULL DEFAULT false,
+  ADD CONSTRAINT products_review_controls_visibility
+    CHECK (review_status = 'approved' OR (is_active IS NOT TRUE AND NOT is_featured));
+
+ALTER TABLE public.subscription_tiers
+  ADD COLUMN IF NOT EXISTS duration_days integer NOT NULL DEFAULT 30 CHECK (duration_days BETWEEN 1 AND 3650),
+  ADD COLUMN IF NOT EXISTS features text[] NOT NULL DEFAULT '{}';
+
+CREATE SCHEMA IF NOT EXISTS catalog_admin;
+REVOKE ALL ON SCHEMA catalog_admin FROM PUBLIC;
+GRANT USAGE ON SCHEMA catalog_admin TO authenticated;
+
+CREATE FUNCTION catalog_admin.allowed() RETURNS boolean
+LANGUAGE sql STABLE SECURITY INVOKER SET search_path = ''
+AS $$
+  SELECT EXISTS (
+    SELECT 1 FROM public.profiles WHERE id = auth.uid() AND role = 'admin' AND is_active IS DISTINCT FROM false
+  )
+$$;
+
+CREATE FUNCTION catalog_admin.guard_product_moderation() RETURNS trigger
+LANGUAGE plpgsql SECURITY INVOKER SET search_path = ''
+AS $$
+BEGIN
+  IF current_user IN ('anon', 'authenticated') AND public.is_admin() IS DISTINCT FROM true THEN
+    IF TG_OP = 'INSERT' THEN
+      IF NEW.review_status <> 'approved' OR NEW.is_featured THEN
+        RAISE EXCEPTION USING ERRCODE = '42501', MESSAGE = 'مراجعة المنتجات وتمييزها من صلاحيات الأدمن.';
+      END IF;
+    ELSIF (NEW.review_status, NEW.is_featured) IS DISTINCT FROM (OLD.review_status, OLD.is_featured) THEN
+      RAISE EXCEPTION USING ERRCODE = '42501', MESSAGE = 'مراجعة المنتجات وتمييزها من صلاحيات الأدمن.';
+    END IF;
+  END IF;
+  RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER guard_catalog_product_moderation
+BEFORE INSERT OR UPDATE OF review_status, is_featured ON public.products
+FOR EACH ROW EXECUTE FUNCTION catalog_admin.guard_product_moderation();
+
+CREATE FUNCTION catalog_admin.set_merchant(p_merchant_id uuid, p_approved boolean) RETURNS json
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = ''
+AS $$
+BEGIN
+  IF NOT catalog_admin.allowed() THEN
+    RETURN json_build_object('success', false, 'error', 'forbidden');
+  END IF;
+  IF p_approved IS NULL THEN
+    RAISE EXCEPTION USING ERRCODE = '22023', MESSAGE = 'اختر حالة اعتماد صالحة.';
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM public.profiles WHERE id = p_merchant_id AND role = 'merchant'
+      AND (NOT p_approved OR is_active IS DISTINCT FROM false)) THEN
+    RAISE EXCEPTION USING ERRCODE = '22023', MESSAGE = 'لا يمكن اعتماد حساب تاجر محظور أو غير موجود.';
+  END IF;
+  UPDATE public.merchants SET is_verified = p_approved,
+    status = CASE WHEN p_approved THEN 'active' ELSE 'suspended' END, updated_at = now()
+  WHERE id = p_merchant_id;
+  IF NOT FOUND THEN
+    RETURN json_build_object('success', false, 'error', 'not_found');
+  END IF;
+  UPDATE public.stores SET is_active = p_approved,
+    is_open = CASE WHEN p_approved THEN is_open ELSE false END, updated_at = now()
+  WHERE merchant_id = p_merchant_id;
+  RETURN json_build_object('success', true);
+END;
+$$;
+
+CREATE FUNCTION catalog_admin.remove_record(p_kind text, p_id text) RETURNS json
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = ''
+AS $$
+DECLARE v_category_id uuid; v_tier_id integer;
+BEGIN
+  IF NOT catalog_admin.allowed() THEN
+    RETURN json_build_object('success', false, 'error', 'forbidden');
+  END IF;
+  IF p_kind = 'categories' THEN
+    v_category_id := p_id::uuid;
+    PERFORM 1 FROM public.categories AS cat WHERE cat.id = v_category_id FOR UPDATE;
+    IF NOT FOUND THEN RETURN json_build_object('success', false, 'error', 'not_found'); END IF;
+    IF EXISTS (SELECT 1 FROM public.products AS p WHERE p.category_id = v_category_id)
+       OR EXISTS (SELECT 1 FROM public.store_categories AS sc WHERE sc.category_id = v_category_id) THEN
+      RAISE EXCEPTION USING ERRCODE = '23503', MESSAGE = 'انقل المنتجات والمتاجر المرتبطة إلى قسم آخر قبل الحذف.';
+    END IF;
+    DELETE FROM public.categories WHERE id = v_category_id;
+  ELSIF p_kind = 'tiers' THEN
+    v_tier_id := p_id::integer;
+    PERFORM 1 FROM public.subscription_tiers AS tier WHERE tier.id = v_tier_id FOR UPDATE;
+    IF NOT FOUND THEN RETURN json_build_object('success', false, 'error', 'not_found'); END IF;
+    IF EXISTS (SELECT 1 FROM public.merchants WHERE current_tier_id = v_tier_id) THEN
+      RAISE EXCEPTION USING ERRCODE = '23503', MESSAGE = 'هذه الباقة مرتبطة بتاجر. انقله إلى باقة أخرى أولًا.';
+    END IF;
+    DELETE FROM public.subscription_tiers WHERE id = v_tier_id;
+  ELSE
+    RETURN json_build_object('success', false, 'error', 'نوع السجل غير صالح.');
+  END IF;
+  RETURN json_build_object('success', true);
+END;
+$$;
+
+CREATE FUNCTION catalog_admin.review_topup(
+  p_scope text, p_topup_id uuid, p_approve boolean, p_expected_amount numeric, p_expected_reference text,
+  p_amount numeric, p_reference text, p_notes text
+) RETURNS json LANGUAGE plpgsql SECURITY DEFINER SET search_path = ''
+AS $$
+DECLARE topup record; response json;
+BEGIN
+  IF NOT catalog_admin.allowed() THEN
+    RETURN json_build_object('success', false, 'error', 'forbidden');
+  END IF;
+  IF p_approve IS NULL OR p_amount IS NULL OR p_amount <= 0
+      OR p_amount::text IN ('NaN','Infinity','-Infinity') OR p_amount <> round(p_amount, 2) THEN
+    RAISE EXCEPTION USING ERRCODE = '22023', MESSAGE = 'أدخل مبلغ شحن صالحًا.';
+  END IF;
+
+  IF p_scope = 'store' THEN
+    SELECT status, amount, instapay_reference INTO topup FROM public.store_wallet_topups WHERE id = p_topup_id FOR UPDATE;
+  ELSIF p_scope = 'company' THEN
+    SELECT status, amount, instapay_reference INTO topup FROM public.delivery_company_wallet_topups WHERE id = p_topup_id FOR UPDATE;
+  ELSE
+    RAISE EXCEPTION USING ERRCODE = '22023', MESSAGE = 'نوع المحفظة غير صالح.';
+  END IF;
+  IF NOT FOUND THEN RETURN json_build_object('success', false, 'error', 'not_found'); END IF;
+  IF topup.status <> 'pending' THEN RETURN json_build_object('success', false, 'error', 'already_processed'); END IF;
+  IF (topup.amount, topup.instapay_reference) IS DISTINCT FROM (p_expected_amount, p_expected_reference) THEN
+    RAISE EXCEPTION USING ERRCODE = '40001', MESSAGE = 'تغيّر المبلغ أو المرجع. حدّث القائمة ثم أعد المراجعة.';
+  END IF;
+
+  IF p_scope = 'store' THEN
+    UPDATE public.store_wallet_topups SET amount = p_amount, instapay_reference = p_reference WHERE id = p_topup_id;
+    IF p_approve THEN response := public.approve_store_wallet_topup(p_topup_id, p_notes);
+    ELSE response := public.reject_store_wallet_topup(p_topup_id, p_notes); END IF;
+  ELSE
+    UPDATE public.delivery_company_wallet_topups SET amount = p_amount, instapay_reference = p_reference WHERE id = p_topup_id;
+    IF p_approve THEN response := public.approve_delivery_company_wallet_topup(p_topup_id, p_notes);
+    ELSE response := public.reject_delivery_company_wallet_topup(p_topup_id, p_notes); END IF;
+  END IF;
+
+  IF (response->>'success') IS DISTINCT FROM 'true' THEN
+    RAISE EXCEPTION USING ERRCODE = '22023', MESSAGE = coalesce(response->>'error', 'تعذّر البت في الطلب.');
+  END IF;
+  RETURN response;
+END;
+$$;
+
+CREATE TABLE catalog_admin.wallet_adjustments (
+  request_id uuid PRIMARY KEY,
+  actor_id uuid NOT NULL,
+  arguments jsonb NOT NULL,
+  response json NOT NULL
+);
+
+CREATE FUNCTION catalog_admin.adjust_wallet(
+  p_request_id uuid, p_scope text, p_owner_id uuid, p_amount numeric, p_credit boolean, p_notes text
+) RETURNS json LANGUAGE plpgsql SECURITY DEFINER SET search_path = ''
+AS $$
+DECLARE previous catalog_admin.wallet_adjustments; response json;
+  args jsonb := jsonb_build_array(p_scope, p_owner_id, p_amount, p_credit, p_notes);
+BEGIN
+  IF NOT catalog_admin.allowed() THEN
+    RETURN json_build_object('success', false, 'error', 'forbidden');
+  END IF;
+  IF p_request_id IS NULL OR p_owner_id IS NULL OR p_credit IS NULL OR
+      p_amount IS NULL OR p_amount <= 0 OR p_amount::text IN ('NaN','Infinity','-Infinity') OR p_amount <> round(p_amount, 2) THEN
+    RAISE EXCEPTION USING ERRCODE = '22023', MESSAGE = 'أدخل صاحب المحفظة ومبلغًا صالحًا.';
+  END IF;
+  PERFORM pg_advisory_xact_lock(hashtextextended(p_request_id::text, 221002));
+  SELECT * INTO previous FROM catalog_admin.wallet_adjustments WHERE request_id = p_request_id;
+  IF FOUND THEN
+    IF previous.actor_id IS DISTINCT FROM auth.uid() OR previous.arguments IS DISTINCT FROM args THEN
+      RAISE EXCEPTION USING ERRCODE = '22023', MESSAGE = 'معرّف هذا الطلب مرتبط بتعديل مختلف.';
+    END IF;
+    RETURN previous.response;
+  END IF;
+  IF p_scope = 'store' THEN
+    response := public.admin_adjust_store_wallet_balance(p_owner_id, p_amount, p_credit, p_notes);
+  ELSIF p_scope = 'company' THEN
+    response := public.admin_adjust_delivery_company_wallet_balance(p_owner_id, p_amount, p_credit, p_notes);
+  ELSE
+    RAISE EXCEPTION USING ERRCODE = '22023', MESSAGE = 'نوع المحفظة غير صالح.';
+  END IF;
+  IF (response->>'success') = 'true' THEN
+    INSERT INTO catalog_admin.wallet_adjustments VALUES (p_request_id, auth.uid(), args, response);
+  END IF;
+  RETURN response;
+END;
+$$;
+
+CREATE FUNCTION public.admin_set_catalog_merchant(p_merchant_id uuid, p_approved boolean) RETURNS json
+LANGUAGE sql SECURITY INVOKER SET search_path = ''
+AS $$ SELECT catalog_admin.set_merchant(p_merchant_id, p_approved) $$;
+
+CREATE FUNCTION public.admin_remove_catalog_record(p_kind text, p_id text) RETURNS json
+LANGUAGE sql SECURITY INVOKER SET search_path = ''
+AS $$ SELECT catalog_admin.remove_record(p_kind, p_id) $$;
+
+CREATE FUNCTION public.admin_review_catalog_topup(
+  p_scope text, p_topup_id uuid, p_approve boolean, p_expected_amount numeric, p_expected_reference text,
+  p_amount numeric, p_reference text, p_notes text
+) RETURNS json LANGUAGE sql SECURITY INVOKER SET search_path = ''
+AS $$ SELECT catalog_admin.review_topup(p_scope, p_topup_id, p_approve, p_expected_amount, p_expected_reference, p_amount, p_reference, p_notes) $$;
+
+CREATE FUNCTION public.admin_adjust_catalog_wallet(
+  p_request_id uuid, p_scope text, p_owner_id uuid, p_amount numeric, p_credit boolean, p_notes text
+) RETURNS json LANGUAGE sql SECURITY INVOKER SET search_path = ''
+AS $$ SELECT catalog_admin.adjust_wallet(p_request_id, p_scope, p_owner_id, p_amount, p_credit, p_notes) $$;
+
+REVOKE ALL ON ALL FUNCTIONS IN SCHEMA catalog_admin FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION public.admin_set_catalog_merchant(uuid, boolean), public.admin_remove_catalog_record(text, text),
+  public.admin_review_catalog_topup(text, uuid, boolean, numeric, text, numeric, text, text),
+  public.admin_adjust_catalog_wallet(uuid, text, uuid, numeric, boolean, text) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION catalog_admin.set_merchant(uuid, boolean), catalog_admin.remove_record(text, text),
+  catalog_admin.review_topup(text, uuid, boolean, numeric, text, numeric, text, text),
+  catalog_admin.adjust_wallet(uuid, text, uuid, numeric, boolean, text),
+  public.admin_set_catalog_merchant(uuid, boolean), public.admin_remove_catalog_record(text, text),
+  public.admin_review_catalog_topup(text, uuid, boolean, numeric, text, numeric, text, text),
+  public.admin_adjust_catalog_wallet(uuid, text, uuid, numeric, boolean, text) TO authenticated;
+
+CREATE OR REPLACE FUNCTION public.approve_store_wallet_topup(p_topup_id uuid, p_notes text DEFAULT NULL::text)
+ RETURNS json
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'public'
+AS $function$
+DECLARE
+  v_topup RECORD;
+  v_wallet public.store_wallets%rowtype;
+  v_new_balance NUMERIC;
+BEGIN
+  IF auth.uid() IS NULL OR NOT EXISTS (
+    SELECT 1 FROM public.profiles WHERE id = auth.uid() AND role = 'admin' AND is_active IS DISTINCT FROM false
+  ) THEN
+    RETURN json_build_object('success', false, 'error', 'forbidden');
+  END IF;
+  SELECT * INTO v_topup
+  FROM public.store_wallet_topups
+  WHERE id = p_topup_id
+  FOR UPDATE;
+
+  IF NOT FOUND THEN
+    RETURN json_build_object('success', false, 'error', 'not_found');
+  END IF;
+
+  IF v_topup.status <> 'pending' THEN
+    RETURN json_build_object('success', false, 'error', 'already_processed');
+  END IF;
+
+  SELECT * INTO v_wallet
+  FROM public.store_wallets
+  WHERE store_id = v_topup.store_id
+  FOR UPDATE;
+
+  IF NOT FOUND THEN
+    INSERT INTO public.store_wallets (store_id, balance)
+    VALUES (v_topup.store_id, 0)
+    RETURNING * INTO v_wallet;
+  END IF;
+
+  v_new_balance := v_wallet.balance + v_topup.amount;
+
+  UPDATE public.store_wallets
+  SET balance = v_new_balance,
+      updated_at = NOW()
+  WHERE id = v_wallet.id;
+
+  INSERT INTO public.store_wallet_transactions (
+    wallet_id, store_id, order_id, type, amount, balance_before, balance_after, notes
+  ) VALUES (
+    v_wallet.id, v_topup.store_id, NULL, 'deposit',
+    v_topup.amount, v_wallet.balance, v_new_balance, 'Approved topup request'
+  );
+
+  UPDATE public.store_wallet_topups
+  SET status = 'approved',
+      reviewed_by = auth.uid(),
+      reviewed_at = NOW(),
+      notes = COALESCE(p_notes, notes)
+  WHERE id = p_topup_id;
+
+  IF v_wallet.balance < 0 AND v_new_balance >= 0 THEN
+    UPDATE public.stores
+    SET is_open = TRUE, updated_at = NOW()
+    WHERE id = v_topup.store_id
+      AND is_active = TRUE;
+  END IF;
+
+  RETURN json_build_object('success', true, 'balance', v_new_balance);
+END;
+$function$;
+
+CREATE OR REPLACE FUNCTION public.reject_store_wallet_topup(p_topup_id uuid, p_notes text DEFAULT NULL::text)
+ RETURNS json
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'public'
+AS $function$
+DECLARE
+  v_topup RECORD;
+BEGIN
+  IF auth.uid() IS NULL OR NOT EXISTS (
+    SELECT 1 FROM public.profiles WHERE id = auth.uid() AND role = 'admin' AND is_active IS DISTINCT FROM false
+  ) THEN
+    RETURN json_build_object('success', false, 'error', 'forbidden');
+  END IF;
+  SELECT * INTO v_topup
+  FROM public.store_wallet_topups
+  WHERE id = p_topup_id
+  FOR UPDATE;
+
+  IF NOT FOUND THEN
+    RETURN json_build_object('success', false, 'error', 'not_found');
+  END IF;
+
+  IF v_topup.status <> 'pending' THEN
+    RETURN json_build_object('success', false, 'error', 'already_processed');
+  END IF;
+
+  UPDATE public.store_wallet_topups
+  SET status = 'rejected',
+      reviewed_by = auth.uid(),
+      reviewed_at = NOW(),
+      notes = COALESCE(p_notes, notes)
+  WHERE id = p_topup_id;
+
+  RETURN json_build_object('success', true);
+END;
+$function$;
+
+CREATE OR REPLACE FUNCTION public.admin_create_user(user_email text, user_password text, user_full_name text, user_phone text, user_role text DEFAULT 'client'::text)
+ RETURNS json
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'public', 'extensions'
+AS $function$
+DECLARE
+  caller_uid UUID := auth.uid();
+  caller_role TEXT;
+  new_user_id UUID;
+  normalized_role TEXT;
+  caller_company_id UUID;
+BEGIN
+  IF caller_uid IS NULL THEN
+    RETURN json_build_object('success', false, 'error', 'Failed to check user auth status');
+  END IF;
+
+  SELECT role INTO caller_role
+  FROM public.profiles
+  WHERE id = caller_uid;
+
+  IF caller_role IS NULL OR caller_role NOT IN ('admin', 'delivery_company_admin') THEN
+    RETURN json_build_object('success', false, 'error', 'Only owner admin or delivery admin can create users');
+  END IF;
+
+  normalized_role := lower(trim(coalesce(user_role, 'client')));
+
+  IF normalized_role NOT IN ('client', 'merchant', 'captain', 'admin', 'delivery_company_admin') THEN
+    RETURN json_build_object('success', false, 'error', 'Invalid role');
+  END IF;
+
+  IF caller_role = 'delivery_company_admin' AND normalized_role <> 'captain' THEN
+    RETURN json_build_object('success', false, 'error', 'Delivery admin can create captains only');
+  END IF;
+
+  IF LENGTH(TRIM(user_email)) = 0 THEN
+    RETURN json_build_object('success', false, 'error', 'Email is required');
+  END IF;
+
+  IF LENGTH(user_password) < 6 THEN
+    RETURN json_build_object('success', false, 'error', 'Password must be at least 6 characters');
+  END IF;
+
+  IF EXISTS (SELECT 1 FROM auth.users WHERE email = LOWER(TRIM(user_email))) THEN
+    RETURN json_build_object('success', false, 'error', 'Email already registered');
+  END IF;
+
+  IF caller_role = 'delivery_company_admin' AND normalized_role = 'captain' THEN
+    SELECT dc.id
+    INTO caller_company_id
+    FROM public.delivery_companies dc
+    WHERE dc.admin_id = caller_uid
+    ORDER BY dc.created_at DESC
+    LIMIT 1;
+
+    IF caller_company_id IS NULL THEN
+      RETURN json_build_object('success', false, 'error', 'No delivery company linked to this admin. Owner must create company first');
+    END IF;
+  END IF;
+
+  new_user_id := gen_random_uuid();
+
+  INSERT INTO auth.users (
+    id, instance_id, aud, role, email, encrypted_password, email_confirmed_at,
+    raw_app_meta_data, raw_user_meta_data, created_at, updated_at,
+    confirmation_token, recovery_token, email_change_token_new, email_change
+  ) VALUES (
+    new_user_id,
+    '00000000-0000-0000-0000-000000000000',
+    'authenticated',
+    'authenticated',
+    LOWER(TRIM(user_email)),
+    crypt(user_password, gen_salt('bf')),
+    NOW(),
+    jsonb_build_object('provider', 'email', 'providers', ARRAY['email']),
+    jsonb_build_object('full_name', user_full_name, 'phone', user_phone, 'role', normalized_role),
+    NOW(), NOW(), '', '', '', ''
+  );
+
+  INSERT INTO auth.identities (id, user_id, provider_id, identity_data, provider, last_sign_in_at, created_at, updated_at)
+  VALUES (
+    gen_random_uuid(),
+    new_user_id,
+    LOWER(TRIM(user_email)),
+    jsonb_build_object('sub', new_user_id::text, 'email', LOWER(TRIM(user_email))),
+    'email', NOW(), NOW(), NOW()
+  );
+
+  INSERT INTO public.profiles (id, full_name, email, phone, role, is_active, created_at, updated_at)
+  VALUES (new_user_id, user_full_name, LOWER(TRIM(user_email)), user_phone, normalized_role, true, NOW(), NOW())
+  ON CONFLICT (id) DO UPDATE SET
+    full_name = EXCLUDED.full_name,
+    email = EXCLUDED.email,
+    phone = EXCLUDED.phone,
+    role = EXCLUDED.role,
+    updated_at = NOW();
+
+  IF normalized_role = 'captain' THEN
+    INSERT INTO public.captains (
+      id,
+      status,
+      is_online,
+      is_available,
+      is_active,
+      verification_status,
+      contact_phone,
+      delivery_company_id,
+      created_at,
+      updated_at
+    )
+    VALUES (
+      new_user_id,
+      'offline',
+      FALSE,
+      TRUE,
+      TRUE,
+      'pending',
+      user_phone,
+      caller_company_id,
+      NOW(),
+      NOW()
+    )
+    ON CONFLICT (id) DO UPDATE SET
+      status = EXCLUDED.status,
+      is_online = EXCLUDED.is_online,
+      is_available = EXCLUDED.is_available,
+      is_active = EXCLUDED.is_active,
+      verification_status = EXCLUDED.verification_status,
+      contact_phone = EXCLUDED.contact_phone,
+      delivery_company_id = COALESCE(EXCLUDED.delivery_company_id, public.captains.delivery_company_id),
+      updated_at = NOW();
+  END IF;
+
+  RETURN json_build_object('success', true, 'user_id', new_user_id, 'message', 'User created successfully');
+EXCEPTION WHEN OTHERS THEN
+  RETURN json_build_object('success', false, 'error', SQLERRM);
+END;
+$function$;
+
+CREATE OR REPLACE FUNCTION public.admin_update_user(p_user_id text, new_full_name text DEFAULT NULL::text, new_email text DEFAULT NULL::text, new_phone text DEFAULT NULL::text, new_role text DEFAULT NULL::text, new_password text DEFAULT NULL::text)
+ RETURNS json
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'public', 'extensions'
+AS $function$
+DECLARE
+  caller_uid UUID := auth.uid();
+  caller_role TEXT;
+  current_email TEXT;
+  uid TEXT := p_user_id;
+  target_role TEXT;
+BEGIN
+  IF caller_uid IS NULL THEN
+    RETURN json_build_object('success', false, 'error', 'Failed to check user auth status');
+  END IF;
+
+  SELECT role INTO caller_role FROM public.profiles WHERE id = caller_uid;
+  IF caller_role IS NULL OR caller_role NOT IN ('admin', 'delivery_company_admin') THEN
+    RETURN json_build_object('success', false, 'error', 'Only owner admin or delivery admin can update users');
+  END IF;
+
+  SELECT role INTO target_role FROM public.profiles WHERE id::text = uid;
+  IF target_role IS NULL THEN
+    RETURN json_build_object('success', false, 'error', 'User not found');
+  END IF;
+
+  IF caller_role = 'delivery_company_admin' THEN
+    IF target_role <> 'captain' THEN
+      RETURN json_build_object('success', false, 'error', 'Delivery admin can update captains only');
+    END IF;
+
+    IF NOT EXISTS (
+      SELECT 1
+      FROM public.captains c
+      JOIN public.delivery_companies dc ON dc.id = c.delivery_company_id
+      WHERE c.id::text = uid
+        AND dc.admin_id = caller_uid
+    ) THEN
+      RETURN json_build_object('success', false, 'error', 'Captain is خارج نطاق مسؤول الدليفري');
+    END IF;
+
+    IF new_role IS NOT NULL AND lower(trim(new_role)) <> 'captain' THEN
+      RETURN json_build_object('success', false, 'error', 'Delivery admin cannot change role from captain');
+    END IF;
+  END IF;
+
+  IF uid = caller_uid::text AND new_role IS NOT NULL AND new_role IS DISTINCT FROM caller_role THEN
+    RETURN json_build_object('success', false, 'error', 'لا يمكن تغيير دور حسابك الحالي.');
+  END IF;
+
+  SELECT email INTO current_email FROM auth.users WHERE id::text = uid;
+  IF current_email IS NULL THEN
+    RETURN json_build_object('success', false, 'error', 'User not found');
+  END IF;
+
+  IF new_email IS NOT NULL AND LOWER(TRIM(new_email)) != current_email THEN
+    IF EXISTS (SELECT 1 FROM auth.users WHERE email = LOWER(TRIM(new_email)) AND id::text != uid) THEN
+      RETURN json_build_object('success', false, 'error', 'Email already in use');
+    END IF;
+    UPDATE auth.users
+    SET
+      email = LOWER(TRIM(new_email)),
+      raw_user_meta_data = raw_user_meta_data || jsonb_build_object(
+        'full_name', COALESCE(new_full_name, raw_user_meta_data->>'full_name'),
+        'phone', COALESCE(new_phone, raw_user_meta_data->>'phone'),
+        'role', COALESCE(new_role, raw_user_meta_data->>'role')
+      ),
+      updated_at = NOW()
+    WHERE id::text = uid;
+
+    UPDATE auth.identities
+    SET
+      identity_data = identity_data || jsonb_build_object('email', LOWER(TRIM(new_email))),
+      provider_id = LOWER(TRIM(new_email)),
+      updated_at = NOW()
+    WHERE user_id::text = uid AND provider = 'email';
+  ELSE
+    UPDATE auth.users
+    SET
+      raw_user_meta_data = raw_user_meta_data || jsonb_build_object(
+        'full_name', COALESCE(new_full_name, raw_user_meta_data->>'full_name'),
+        'phone', COALESCE(new_phone, raw_user_meta_data->>'phone'),
+        'role', COALESCE(new_role, raw_user_meta_data->>'role')
+      ),
+      updated_at = NOW()
+    WHERE id::text = uid;
+  END IF;
+
+  IF new_password IS NOT NULL AND LENGTH(new_password) >= 6 THEN
+    UPDATE auth.users
+    SET encrypted_password = crypt(new_password, gen_salt('bf')), updated_at = NOW()
+    WHERE id::text = uid;
+  END IF;
+
+  UPDATE public.profiles
+  SET
+    full_name = COALESCE(new_full_name, full_name),
+    email = COALESCE(LOWER(TRIM(new_email)), email),
+    phone = COALESCE(new_phone, phone),
+    role = COALESCE(new_role, role),
+    updated_at = NOW()
+  WHERE id::text = uid;
+
+  RETURN json_build_object('success', true, 'user_id', uid, 'message', 'User updated successfully');
+EXCEPTION WHEN OTHERS THEN
+  RETURN json_build_object('success', false, 'error', SQLERRM);
+END;
+$function$;
+
+CREATE OR REPLACE FUNCTION public.activate_merchant_subscription(p_merchant_id uuid, p_tier_id integer)
+ RETURNS void
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'public'
+AS $function$
+DECLARE
+    v_monthly_price DECIMAL(10, 2);
+    v_duration_days integer;
+    v_old_duration_days integer;
+    v_included_orders INT;
+    v_wallet_balance DECIMAL(10, 2);
+    v_tier_name VARCHAR(50);
+    v_current_remaining INT;
+    v_new_remaining INT;
+    v_current_tier INT;
+    v_current_expiry TIMESTAMPTZ;
+    v_remaining_days DECIMAL;
+    v_days_compensation INT;
+    v_old_included_orders INT;
+BEGIN
+    IF (auth.uid() IS DISTINCT FROM p_merchant_id OR auth.uid() IS NULL)
+       AND public.is_admin() IS DISTINCT FROM true
+       AND coalesce(auth.jwt()->>'role', '') <> 'service_role' THEN
+        RAISE EXCEPTION USING ERRCODE = '42501', MESSAGE = 'لا تملك صلاحية تفعيل اشتراك هذا التاجر.';
+    END IF;
+
+    -- 1. جلب تفاصيل الباقة المطلوبة
+    SELECT monthly_price, included_orders, name, duration_days
+    INTO v_monthly_price, v_included_orders, v_tier_name, v_duration_days
+    FROM public.subscription_tiers
+    WHERE id = p_tier_id;
+
+    IF v_tier_name IS NULL THEN
+        RAISE EXCEPTION 'الباقة المطلوبة غير موجودة في النظام';
+    END IF;
+
+    -- 2. جلب رصيد المحفظة والاشتراك السابق للتاجر مع قفل الصف لمنع التعارض والسباق
+    SELECT wallet_balance, remaining_orders, current_tier_id, package_expiry_date
+    INTO v_wallet_balance, v_current_remaining, v_current_tier, v_current_expiry
+    FROM public.merchants
+    WHERE id = p_merchant_id
+    FOR UPDATE;
+
+    IF v_wallet_balance IS NULL THEN
+        RAISE EXCEPTION 'التاجر غير موجود في النظام';
+    END IF;
+
+    -- 3. التحقق من كفاية رصيد المحفظة لتفعيل الباقة
+    IF v_wallet_balance < v_monthly_price THEN
+        RAISE EXCEPTION 'رصيد المحفظة غير كافٍ لتفعيل الباقة. سعر الباقة: % جنيه، رصيدك الحالي: % جنيه',
+                        v_monthly_price, v_wallet_balance;
+    END IF;
+
+    -- 3.5 حساب تعويض الأيام المتبقية
+    v_days_compensation := 0;
+    IF v_current_tier IS NOT NULL AND v_current_expiry IS NOT NULL AND v_current_expiry > NOW() THEN
+        v_remaining_days := EXTRACT(EPOCH FROM (v_current_expiry - NOW())) / 86400.0;
+
+        SELECT included_orders, duration_days INTO v_old_included_orders, v_old_duration_days
+        FROM public.subscription_tiers
+        WHERE id = v_current_tier;
+
+        IF v_old_included_orders IS NOT NULL THEN
+            IF v_old_included_orders = -1 THEN
+                v_days_compensation := CEIL(v_remaining_days * (100.0 / v_old_duration_days));
+            ELSE
+                v_days_compensation := CEIL(v_remaining_days * (v_old_included_orders::DECIMAL / v_old_duration_days));
+            END IF;
+        END IF;
+    END IF;
+
+    -- 4. حساب عدد الأوردرات الجديدة مع ترحيل الأوردرات المتبقية (Rollover) وتعويض الأيام
+    IF v_included_orders = -1 THEN
+        v_new_remaining := -1; -- باقة غير محدودة
+    ELSE
+        IF v_current_tier IS NOT NULL AND v_current_remaining > 0 THEN
+            v_new_remaining := v_included_orders + v_current_remaining + v_days_compensation;
+        ELSE
+            v_new_remaining := v_included_orders + v_days_compensation;
+        END IF;
+    END IF;
+
+    -- 5. خصم قيمة الباقة من المحفظة وتحديث بيانات الاشتراك
+    UPDATE public.merchants
+    SET wallet_balance = wallet_balance - v_monthly_price,
+        current_tier_id = p_tier_id,
+        remaining_orders = v_new_remaining,
+        overlimit_orders_count = 0,
+        package_expiry_date = NOW() + make_interval(days => v_duration_days),
+        status = 'active',
+        updated_at = NOW()
+    WHERE id = p_merchant_id;
+
+    -- 6. تسجيل حركة الخصم في جدول الحركات
+    INSERT INTO public.wallet_transactions (merchant_id, amount, type, description)
+    VALUES (p_merchant_id, v_monthly_price, 'debit', 'خصم قيمة الاشتراك في ' || v_tier_name);
+
+    -- 6.5 تسجيل تفاصيل تجديد/ترقية الاشتراك في سجل الاشتراكات
+    INSERT INTO public.subscription_history (
+        merchant_id,
+        tier_id,
+        tier_name,
+        price_paid,
+        start_date,
+        end_date,
+        orders_included,
+        orders_rolled_over,
+        orders_compensated
+    )
+    VALUES (
+        p_merchant_id,
+        p_tier_id,
+        v_tier_name,
+        v_monthly_price,
+        NOW(),
+        NOW() + make_interval(days => v_duration_days),
+        v_included_orders,
+        COALESCE(v_current_remaining, 0),
+        COALESCE(v_days_compensation, 0)
+    );
+END;
+$function$;
+
+-- >>> Source: 20261129121434_admin_marketing_runtime_settings.sql
+create schema if not exists admin_marketing;
+
+create function public.admin_publish_market_settings(
+  p_global jsonb,
+  p_preferences jsonb,
+  p_expected_at timestamptz
+)
+returns void
+language plpgsql
+security invoker
+set search_path = ''
+as $$
+declare
+  v_current public.app_settings%rowtype;
+  v_next public.app_settings%rowtype;
+begin
+  if auth.uid() is null or not coalesce(public.is_admin(), false) then
+    raise exception 'هذه العملية متاحة للإدارة فقط' using errcode = '42501';
+  end if;
+
+  select * into strict v_current
+  from public.app_settings
+  order by id
+  limit 1
+  for update;
+  if v_current.updated_at is distinct from p_expected_at then
+    raise exception 'تم تعديل الإعدادات في جلسة أخرى. حدّث الصفحة ثم أعد المحاولة';
+  end if;
+
+  v_next := jsonb_populate_record(v_current, p_global);
+  if v_next.app_delivery_base_fee < 0 or v_next.app_delivery_fee_per_km < 0
+     or v_next.app_delivery_max_distance < 0 or v_next.app_delivery_estimated_time < 0
+     or v_next.multi_store_delivery_fee_per_km < 0 or v_next.multi_store_delivery_min_distance < 0
+     or v_next.support_email !~ '^[^[:space:]@]+@[^[:space:]@]+$'
+     or nullif(btrim(v_next.support_phone), '') is null
+     or v_next.support_website !~ '^https?://[^[:space:]]+$'
+     or not coalesce(p_preferences ->> 'app_minimum_order_amount' ~ '^[0-9]{1,9}([.][0-9]{1,2})?$', false)
+     or not coalesce(p_preferences ->> 'shop_order_commission_percent' ~ '^[0-9]{1,3}([.][0-9]{1,2})?$', false) then
+    raise exception 'تحقق من بيانات التواصل وقيم التوصيل والطلبات';
+  end if;
+  if (p_preferences ->> 'shop_order_commission_percent')::numeric > 100 then
+    raise exception 'نسبة العمولة يجب أن تكون بين صفر و١٠٠٪';
+  end if;
+  if not coalesce(p_preferences ->> 'app_maintenance_mode' in ('true', 'false'), false)
+     or not coalesce(p_preferences ->> 'app_payment_cash_enabled' in ('true', 'false'), false)
+     or not coalesce(p_preferences ->> 'app_payment_card_enabled' in ('true', 'false'), false)
+     or not coalesce(p_preferences ->> 'app_payment_wallet_enabled' in ('true', 'false'), false) then
+    raise exception 'تحقق من إعدادات الصيانة وطرق الدفع';
+  end if;
+
+  update public.app_settings set
+    app_delivery_base_fee = v_next.app_delivery_base_fee,
+    app_delivery_fee_per_km = v_next.app_delivery_fee_per_km,
+    app_delivery_max_distance = v_next.app_delivery_max_distance,
+    app_delivery_estimated_time = v_next.app_delivery_estimated_time,
+    multi_store_delivery_fee_per_km = v_next.multi_store_delivery_fee_per_km,
+    multi_store_delivery_min_distance = v_next.multi_store_delivery_min_distance,
+    multi_store_delivery_fee_enabled = v_next.multi_store_delivery_fee_enabled,
+    support_email = v_next.support_email,
+    support_phone = v_next.support_phone,
+    support_website = v_next.support_website
+  where id = v_current.id;
+
+  insert into public.settings (setting_key, setting_value, setting_type, description, is_public)
+  values
+    ('app_maintenance_mode', p_preferences ->> 'app_maintenance_mode', 'boolean', 'وضع صيانة تطبيق العملاء', true),
+    ('app_minimum_order_amount', p_preferences ->> 'app_minimum_order_amount', 'number', 'الحد الأدنى لقيمة أصناف طلب كل متجر', true),
+    ('shop_order_commission_percent', p_preferences ->> 'shop_order_commission_percent', 'number', 'نسبة عمولة طلبات المتاجر الجديدة', false),
+    ('app_payment_cash_enabled', p_preferences ->> 'app_payment_cash_enabled', 'boolean', 'السماح بالدفع النقدي', true),
+    ('app_payment_card_enabled', p_preferences ->> 'app_payment_card_enabled', 'boolean', 'السماح بالدفع بالبطاقة', true),
+    ('app_payment_wallet_enabled', p_preferences ->> 'app_payment_wallet_enabled', 'boolean', 'السماح بالدفع بالمحفظة', true),
+    ('admin_instapay_address', coalesce(p_preferences ->> 'admin_instapay_address', ''), 'string', 'عنوان إنستاباي لشحن المحافظ', true),
+    ('admin_instapay_phone', coalesce(p_preferences ->> 'admin_instapay_phone', ''), 'string', 'رقم إنستاباي لشحن المحافظ', true)
+  on conflict (setting_key) do update
+    set setting_value = excluded.setting_value, updated_at = clock_timestamp();
+end;
+$$;
+
+revoke execute on function public.admin_publish_market_settings(jsonb, jsonb, timestamptz) from public, anon;
+grant execute on function public.admin_publish_market_settings(jsonb, jsonb, timestamptz) to authenticated;
+
+create function admin_marketing.touch_app_settings()
+returns trigger
+language plpgsql
+set search_path = ''
+as $$
+begin
+  new.updated_at := clock_timestamp();
+  return new;
+end;
+$$;
+
+revoke execute on function admin_marketing.touch_app_settings() from public, anon, authenticated;
+create trigger admin_marketing_touch_settings before update on public.app_settings
+for each row execute function admin_marketing.touch_app_settings();
+
+create function admin_marketing.guard_app_order_preferences()
+returns trigger
+language plpgsql
+security invoker
+set search_path = ''
+as $$
+declare
+  v_prefs jsonb;
+  v_minimum numeric;
+  v_payment text := coalesce(nullif(new.payment_method, ''), 'cash');
+begin
+  select jsonb_object_agg(setting_key, setting_value) into v_prefs
+  from public.settings
+  where setting_key in ('app_maintenance_mode', 'app_minimum_order_amount', 'app_payment_cash_enabled',
+    'app_payment_card_enabled', 'app_payment_wallet_enabled');
+  if v_prefs ->> 'app_maintenance_mode' = 'true' then
+    raise exception 'التطبيق تحت الصيانة حاليًا. يرجى المحاولة لاحقًا';
+  end if;
+
+  if v_prefs ->> ('app_payment_' || v_payment || '_enabled') = 'false' then
+    raise exception 'طريقة الدفع هذه غير متاحة حاليًا';
+  end if;
+
+  v_minimum := coalesce((v_prefs ->> 'app_minimum_order_amount')::numeric, 0);
+  if v_minimum > 0 and round(new.total_amount - coalesce(new.delivery_fee, 0)
+      - coalesce(new.tax_amount, 0) + coalesce(new.discount_amount, 0), 2) < v_minimum then
+    raise exception 'الحد الأدنى لقيمة أصناف الطلب لكل متجر هو % ج.م', v_minimum;
+  end if;
+  return new;
+end;
+$$;
+
+revoke execute on function admin_marketing.guard_app_order_preferences() from public, anon, authenticated;
+create trigger admin_marketing_guard_order before insert on public.orders
+for each row execute function admin_marketing.guard_app_order_preferences();
+
+create function admin_marketing.store_commission(
+  p_delivery_mode text,
+  p_total_amount numeric,
+  p_delivery_fee numeric,
+  p_tax_amount numeric
+)
+returns numeric
+language sql
+stable
+set search_path = ''
+as $$
+  select round(greatest(case when p_delivery_mode = 'store' then coalesce(p_total_amount, 0)
+      else coalesce(p_total_amount, 0) - coalesce(p_delivery_fee, 0) - coalesce(p_tax_amount, 0)
+    end, 0) * coalesce((
+      select setting_value::numeric
+      from public.settings
+      where setting_key = 'shop_order_commission_percent'
+        and case when setting_value ~ '^[0-9]{1,3}([.][0-9]{1,2})?$' then setting_value::numeric <= 100 else false end
+    ), 5) / 100, 2);
+$$;
+
+revoke execute on function admin_marketing.store_commission(text, numeric, numeric, numeric) from public, anon, authenticated;
+
+create or replace function public.apply_store_wallet_commission()
+returns trigger
+language plpgsql
+security definer
+set search_path = 'public'
+as $$
+declare
+  v_delivery_mode text;
+  v_commission_amount numeric;
+  v_wallet public.store_wallets%rowtype;
+  v_new_balance numeric;
+  v_rows integer;
+begin
+  select delivery_mode into v_delivery_mode from public.stores where id = new.store_id;
+  if v_delivery_mode is null then
+    raise exception 'STORE_NOT_FOUND';
+  end if;
+
+  v_commission_amount := admin_marketing.store_commission(
+    v_delivery_mode, new.total_amount, new.delivery_fee, new.tax_amount
+  );
+  if v_commission_amount = 0 then
+    return new;
+  end if;
+
+  select * into v_wallet from public.store_wallets where store_id = new.store_id for update;
+  if not found then
+    insert into public.store_wallets (store_id, balance)
+    values (new.store_id, 0)
+    returning * into v_wallet;
+  end if;
+
+  v_new_balance := v_wallet.balance - v_commission_amount;
+  update public.store_wallets
+  set balance = v_new_balance, updated_at = now()
+  where id = v_wallet.id;
+
+  insert into public.store_wallet_transactions (
+    wallet_id, store_id, order_id, type, amount, balance_before, balance_after, notes
+  ) values (
+    v_wallet.id, new.store_id, new.id, 'commission', v_commission_amount,
+    v_wallet.balance, v_new_balance, 'Auto commission on order creation'
+  );
+
+  if v_new_balance < -10 then
+    update public.stores
+    set is_open = false, updated_at = now()
+    where id = new.store_id and is_open = true;
+    get diagnostics v_rows = row_count;
+    if v_rows > 0 then
+      perform public.notify_store_wallet_auto_closed(new.store_id, v_new_balance, 'commission');
+    end if;
+  end if;
+  return new;
+end;
+$$;
+
+create or replace function public.can_store_wallet_cover(
+  p_store_id uuid,
+  p_total_amount numeric,
+  p_delivery_fee numeric default 0,
+  p_tax_amount numeric default 0
+)
+returns boolean
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_delivery_mode text;
+  v_balance numeric;
+  v_is_open boolean;
+  v_is_active boolean;
+  v_rows integer;
+begin
+  select delivery_mode, is_open, is_active
+    into v_delivery_mode, v_is_open, v_is_active
+  from public.stores where id = p_store_id;
+  if v_delivery_mode is null or v_is_open is not true or v_is_active is not true then
+    return false;
+  end if;
+  if admin_marketing.store_commission(v_delivery_mode, p_total_amount, p_delivery_fee, p_tax_amount) = 0 then
+    return true;
+  end if;
+
+  select balance into v_balance from public.store_wallets where store_id = p_store_id;
+  if v_balance is null then
+    insert into public.store_wallets (store_id, balance)
+    values (p_store_id, 0) returning balance into v_balance;
+  end if;
+  if v_balance < -10 then
+    update public.stores set is_open = false, updated_at = now()
+    where id = p_store_id and is_open = true;
+    get diagnostics v_rows = row_count;
+    if v_rows > 0 then
+      perform public.notify_store_wallet_auto_closed(p_store_id, v_balance, 'precheck');
+    end if;
+    return false;
+  end if;
+  return true;
+end;
+$$;
+
+-- >>> Source: 20261203130149_app_order_inventory_and_shared_warehouse_codes.sql
+BEGIN;
+
+-- Keep one product per store/barcode while permitting merchants to share a warehouse code.
+ALTER TABLE public.products ADD COLUMN IF NOT EXISTS warehouse_code text;
+
+CREATE UNIQUE INDEX IF NOT EXISTS products_store_barcode_idx
+  ON public.products (store_id, (btrim(barcode)))
+  WHERE nullif(btrim(barcode), '') IS NOT NULL;
+DROP INDEX IF EXISTS public.products_barcode_idx;
+
+CREATE INDEX IF NOT EXISTS idx_products_warehouse_code ON public.products (warehouse_code);
+CREATE INDEX IF NOT EXISTS idx_products_normalized_barcode
+  ON public.products ((btrim(barcode)))
+  WHERE nullif(btrim(barcode), '') IS NOT NULL;
+
+CREATE SCHEMA IF NOT EXISTS warehouse_pos;
+
+CREATE OR REPLACE FUNCTION warehouse_pos.assign_product_warehouse_code()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+DECLARE
+  shared_code text;
+  code text;
+  suffix text;
+BEGIN
+  NEW.barcode := nullif(btrim(NEW.barcode), '');
+  IF TG_OP = 'UPDATE' AND nullif(btrim(OLD.warehouse_code), '') IS NOT NULL THEN
+    NEW.warehouse_code := OLD.warehouse_code;
+    IF NEW.barcode IS NULL OR NEW.barcode IS NOT DISTINCT FROM nullif(btrim(OLD.barcode), '') THEN
+      RETURN NEW;
+    END IF;
+  ELSE
+    NEW.warehouse_code := NULL;
+  END IF;
+
+  -- Allocate and reuse codes under the same transaction-wide lock across stores.
+  PERFORM pg_catalog.pg_advisory_xact_lock(614804, 1);
+  IF NEW.barcode IS NOT NULL THEN
+    SELECT p.warehouse_code INTO shared_code
+    FROM public.products AS p
+    WHERE nullif(btrim(p.barcode), '') IS NOT NULL
+      AND btrim(p.barcode) = NEW.barcode
+      AND nullif(btrim(p.warehouse_code), '') IS NOT NULL
+    ORDER BY p.created_at, p.id
+    LIMIT 1;
+
+    IF shared_code IS NOT NULL THEN
+      IF NEW.warehouse_code IS NOT NULL AND NEW.warehouse_code IS DISTINCT FROM shared_code THEN
+        RAISE EXCEPTION USING ERRCODE = '23505',
+          MESSAGE = 'هذا الباركود مرتبط بكود مخزن مختلف. لا يمكن تغيير كود الصنف الثابت.';
+      END IF;
+      NEW.warehouse_code := shared_code;
+      RETURN NEW;
+    END IF;
+  END IF;
+  IF NEW.warehouse_code IS NOT NULL THEN RETURN NEW; END IF;
+
+  suffix := CASE WHEN NEW.unit IN ('كيلو', 'جرام') THEN 'P' ELSE 'LE' END;
+  FOR attempt IN 1..50 LOOP
+    code := (1000000000 + floor(random() * 9000000000)::bigint)::text || suffix;
+    IF NOT EXISTS (SELECT 1 FROM public.products AS p WHERE p.warehouse_code = code) THEN
+      NEW.warehouse_code := code;
+      RETURN NEW;
+    END IF;
+  END LOOP;
+
+  RAISE EXCEPTION USING ERRCODE = '23505', MESSAGE = 'تعذّر تخصيص كود مخزن فريد.';
+END;
+$$;
+
+REVOKE ALL ON FUNCTION warehouse_pos.assign_product_warehouse_code() FROM PUBLIC, anon, authenticated;
+
+DROP TRIGGER IF EXISTS before_save_product_warehouse_code ON public.products;
+CREATE TRIGGER before_save_product_warehouse_code
+BEFORE INSERT OR UPDATE ON public.products
+FOR EACH ROW EXECUTE FUNCTION warehouse_pos.assign_product_warehouse_code();
+
+UPDATE public.products SET warehouse_code = NULL
+WHERE nullif(btrim(warehouse_code), '') IS NULL;
+
+UPDATE public.products SET barcode = nullif(btrim(barcode), '')
+WHERE barcode IS DISTINCT FROM nullif(btrim(barcode), '');
+
+-- Track exact deductions from accepted app orders to make cancellations reversible.
+CREATE SCHEMA IF NOT EXISTS admin_order_stock;
+REVOKE ALL ON SCHEMA admin_order_stock FROM PUBLIC, anon, authenticated;
+
+CREATE TABLE admin_order_stock.deductions (
+  order_id uuid PRIMARY KEY REFERENCES public.orders(id) ON DELETE CASCADE,
+  product_quantities jsonb NOT NULL,
+  restored_at timestamptz
+);
+ALTER TABLE admin_order_stock.deductions ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON TABLE admin_order_stock.deductions FROM PUBLIC, anon, authenticated;
+
+CREATE FUNCTION admin_order_stock.adjust(p_order_id uuid, p_direction text)
+RETURNS void
+LANGUAGE plpgsql
+SET search_path = ''
+AS $$
+DECLARE
+  selected public.orders;
+  deduction admin_order_stock.deductions;
+  quantities jsonb;
+  line record;
+  stock integer;
+  product_name text;
+BEGIN
+  IF p_direction IS NULL OR p_direction NOT IN ('deduct', 'restore') THEN
+    RAISE EXCEPTION USING ERRCODE = '22023', MESSAGE = 'نوع حركة المخزون غير صالح.';
+  END IF;
+
+  -- Serialize movements for the same order and pending inserts of order items.
+  SELECT * INTO selected FROM public.orders WHERE id = p_order_id FOR UPDATE;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION USING ERRCODE = '22023', MESSAGE = 'الطلب غير موجود.';
+  END IF;
+
+  SELECT * INTO deduction FROM admin_order_stock.deductions WHERE order_id = p_order_id;
+  IF p_direction = 'deduct' THEN
+    IF selected.status IS NULL OR selected.status NOT IN ('confirmed', 'preparing') THEN
+      RAISE EXCEPTION USING ERRCODE = '22023', MESSAGE = 'الخصم متاح للطلبات المؤكدة أو قيد التجهيز.';
+    END IF;
+    IF deduction.order_id IS NOT NULL THEN RETURN; END IF;
+
+    IF EXISTS (
+      SELECT 1 FROM public.order_items AS oi
+      WHERE oi.order_id = p_order_id AND oi.product_id IS NOT NULL
+        AND (oi.quantity IS NULL OR oi.quantity <= 0)
+    ) THEN
+      RAISE EXCEPTION USING ERRCODE = '22023', MESSAGE = 'كميات أصناف الطلب غير صالحة.';
+    END IF;
+
+    SELECT coalesce(jsonb_object_agg(lines.product_id, lines.quantity)
+                     FILTER (WHERE lines.product_id IS NOT NULL), '{}'::jsonb)
+      INTO quantities
+    FROM (
+      SELECT oi.product_id, sum(oi.quantity) AS quantity
+      FROM public.order_items AS oi WHERE oi.order_id = p_order_id GROUP BY oi.product_id
+    ) AS lines
+    HAVING count(*) > 0;
+    IF NOT FOUND THEN
+      RAISE EXCEPTION USING ERRCODE = '22023', MESSAGE = 'انتظر اكتمال إضافة أصناف الطلب قبل تأكيده.';
+    END IF;
+
+    -- Match the POS product lock order so orders and sales can safely overlap.
+    FOR line IN
+      SELECT key::uuid AS product_id, value::bigint AS quantity
+      FROM jsonb_each_text(quantities) ORDER BY key::uuid
+    LOOP
+      SELECT p.stock_quantity, p.name INTO stock, product_name
+      FROM public.products AS p
+      WHERE p.id = line.product_id AND p.store_id = selected.store_id
+      FOR NO KEY UPDATE;
+      IF NOT FOUND THEN
+        RAISE EXCEPTION USING ERRCODE = '22023', MESSAGE = 'أحد أصناف الطلب غير مرتبط بالمتجر.';
+      END IF;
+      IF coalesce(stock, 0) < line.quantity THEN
+        RAISE EXCEPTION USING ERRCODE = '22023',
+          MESSAGE = format('الكمية المتاحة في المخزون لا تكفي للصنف «%s».', product_name);
+      END IF;
+      UPDATE public.products AS p
+      SET stock_quantity = stock - line.quantity, in_stock = stock > line.quantity, updated_at = now()
+      WHERE p.id = line.product_id;
+    END LOOP;
+
+    INSERT INTO admin_order_stock.deductions(order_id, product_quantities)
+    VALUES (p_order_id, quantities);
+  ELSE
+    IF selected.status IS DISTINCT FROM 'cancelled' THEN
+      RAISE EXCEPTION USING ERRCODE = '22023', MESSAGE = 'إرجاع المخزون متاح للطلبات الملغاة.';
+    END IF;
+    IF deduction.order_id IS NULL OR deduction.restored_at IS NOT NULL THEN RETURN; END IF;
+
+    FOR line IN
+      SELECT key::uuid AS product_id, value::bigint AS quantity
+      FROM jsonb_each_text(deduction.product_quantities) ORDER BY key::uuid
+    LOOP
+      UPDATE public.products AS p
+      SET stock_quantity = coalesce(p.stock_quantity, 0) + line.quantity,
+          in_stock = coalesce(p.stock_quantity, 0) + line.quantity > 0, updated_at = now()
+      WHERE p.id = line.product_id;
+    END LOOP;
+
+    UPDATE admin_order_stock.deductions SET restored_at = now() WHERE order_id = p_order_id;
+  END IF;
+END;
+$$;
+
+CREATE FUNCTION admin_order_stock.on_status_change()
+RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER
+SET search_path = ''
+AS $$
+DECLARE
+  actor uuid := auth.uid();
+  direction text;
+BEGIN
+  IF OLD.status = 'pending' AND NEW.status IN ('confirmed', 'preparing') THEN
+    direction := 'deduct';
+  ELSIF NEW.status = 'cancelled' AND EXISTS (
+    SELECT 1 FROM admin_order_stock.deductions AS d
+    WHERE d.order_id = OLD.id AND d.restored_at IS NULL
+  ) THEN
+    direction := 'restore';
+  ELSE
+    RETURN NEW;
+  END IF;
+
+  IF NEW.store_id IS DISTINCT FROM OLD.store_id THEN
+    RAISE EXCEPTION USING ERRCODE = '22023', MESSAGE = 'لا يمكن نقل الطلب بين المتاجر أثناء تعديل المخزون.';
+  END IF;
+  IF coalesce(auth.jwt()->>'role' = 'service_role', false)
+    OR (actor IS NOT NULL AND (
+      public.is_admin()
+      OR EXISTS (SELECT 1 FROM public.stores AS s WHERE s.id = OLD.store_id AND s.merchant_id = actor)
+      OR actor = OLD.captain_id
+      OR EXISTS (
+        SELECT 1 FROM public.delivery_companies AS c WHERE c.id = OLD.delivery_company_id AND c.admin_id = actor
+      )
+      OR (direction = 'restore' AND actor = OLD.client_id AND OLD.status IN ('pending', 'confirmed'))
+    ))
+  THEN
+    PERFORM admin_order_stock.adjust(NEW.id, direction);
+    RETURN NEW;
+  END IF;
+
+  RAISE EXCEPTION USING ERRCODE = '42501', MESSAGE = 'لا تملك صلاحية تعديل مخزون هذا الطلب.';
+END;
+$$;
+
+-- The existing admin order RPC updates orders.status within its transaction.
+CREATE TRIGGER adjust_stock_on_order_status
+AFTER UPDATE OF status ON public.orders
+FOR EACH ROW
+WHEN (OLD.status IS DISTINCT FROM NEW.status)
+EXECUTE FUNCTION admin_order_stock.on_status_change();
+
+CREATE OR REPLACE FUNCTION public.adjust_merchant_stock_for_order(p_order_id uuid, p_direction text)
+RETURNS void
+LANGUAGE plpgsql SECURITY DEFINER
+SET search_path = ''
+AS $$
+BEGIN
+  IF auth.uid() IS NULL OR public.is_admin() IS DISTINCT FROM true THEN
+    RAISE EXCEPTION USING ERRCODE = '42501', MESSAGE = 'تعديل مخزون الطلبات متاح للأدمن فقط.';
+  END IF;
+  PERFORM admin_order_stock.adjust(p_order_id, p_direction);
+END;
+$$;
+
+REVOKE ALL ON FUNCTION
+  admin_order_stock.adjust(uuid, text),
+  admin_order_stock.on_status_change(),
+  public.adjust_merchant_stock_for_order(uuid, text)
+FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.adjust_merchant_stock_for_order(uuid, text) TO authenticated;
+
+COMMIT;
+
+-- Publish new app orders for the administration panel on a fresh Supabase project.
+DO $order_realtime$
+BEGIN
+  IF EXISTS (SELECT 1 FROM pg_publication WHERE pubname = 'supabase_realtime')
+    AND NOT EXISTS (
+      SELECT 1 FROM pg_publication_tables
+      WHERE pubname = 'supabase_realtime' AND schemaname = 'public' AND tablename = 'orders'
+    )
+  THEN
+    ALTER PUBLICATION supabase_realtime ADD TABLE public.orders;
+  END IF;
+END;
+$order_realtime$;
+
+-- ============================================================================
+-- ✅ END OF CONSOLIDATED SCHEMA
+-- ============================================================================

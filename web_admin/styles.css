@@ -722,7 +722,7 @@ body {
   }
 
   .admin-invoice-items :is(th, td) {
-    padding: 1mm;
+    padding: 1.5mm 1mm;
     border-block-end: 1px solid #aaa;
     background: #fff;
     color: #000;
@@ -730,8 +730,22 @@ body {
     vertical-align: top;
   }
 
+  .admin-invoice-items :is(th, td):not(:first-child) {
+    border-inline-start: 0.2mm solid #ccc;
+  }
+
   .admin-invoice-items :is(th, td):first-child {
     width: 42%;
+  }
+
+  .admin-invoice-item-name,
+  .admin-invoice-item-options {
+    display: block;
+  }
+
+  .admin-invoice-item-options {
+    margin-block-start: 0.7mm;
+    font-size: 0.9em;
   }
 
   .admin-invoice-qr {

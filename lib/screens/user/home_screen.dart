@@ -5,6 +5,7 @@ import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/services.dart';
 import 'package:ell_tall_market/widgets/app_shimmer.dart';
 import 'dart:async';
+import 'dart:convert';
 import 'package:ell_tall_market/providers/product_provider.dart';
 import 'package:ell_tall_market/providers/category_provider.dart';
 import 'package:ell_tall_market/providers/store_provider.dart';
@@ -27,6 +28,7 @@ import 'package:ell_tall_market/utils/location_ui_text.dart';
 import 'package:ell_tall_market/utils/cart_helper.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:ell_tall_market/utils/responsive_helper.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 class HomeScreen extends StatefulWidget {
   const HomeScreen({super.key});
@@ -36,6 +38,17 @@ class HomeScreen extends StatefulWidget {
 }
 
 class HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
+  static const _defaultBlocks = [
+    'banners',
+    'today_deals',
+    'featured_stores',
+    'categories',
+    'new_products',
+    'featured_products',
+  ];
+  List<Map<String, dynamic>>? _homeBlocks;
+  bool _maintenanceMode = false;
+  int _marketingRequest = 0;
   final PageController _bannerController = PageController();
   final TextEditingController _searchController = TextEditingController();
   int _currentBannerIndex = 0;
@@ -69,6 +82,56 @@ class HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
     });
 
     _loadData();
+    unawaited(_loadMarketingConfig());
+  }
+
+  Future<void> _loadMarketingConfig() async {
+    final request = ++_marketingRequest;
+    try {
+      final rows = await Supabase.instance.client
+          .from('settings')
+          .select('setting_key, setting_value')
+          .inFilter('setting_key', ['home_ui_config', 'app_maintenance_mode']);
+      if (!mounted || request != _marketingRequest) return;
+      final settings = {
+        for (final row in rows) row['setting_key']: row['setting_value'],
+      };
+      final blocks = _decodeHomeBlocks(settings['home_ui_config']);
+      setState(() {
+        _homeBlocks = blocks;
+        _maintenanceMode = settings['app_maintenance_mode'] == 'true';
+      });
+    } catch (error) {
+      debugPrint('Unable to load home layout: $error');
+    }
+  }
+
+  List<Map<String, dynamic>>? _decodeHomeBlocks(dynamic value) {
+    if (value is! String) return null;
+    try {
+      final config = jsonDecode(value);
+      if (config is! Map<String, dynamic> || config['version'] != 1) {
+        return null;
+      }
+      final blocks = config['blocks'];
+      if (blocks is! List || blocks.length > 40) return null;
+      final seen = <String>{};
+      final result = <Map<String, dynamic>>[];
+      for (final block in blocks) {
+        if (block is! Map<String, dynamic>) return null;
+        final type = block['type'];
+        if (type is! String) return null;
+        if (_defaultBlocks.contains(type)) {
+          if (!seen.add(type)) return null;
+        } else if (!const ['heading', 'text', 'spacer'].contains(type)) {
+          return null;
+        }
+        result.add(block);
+      }
+      return result;
+    } on FormatException {
+      return null;
+    }
   }
 
   @override
@@ -219,13 +282,16 @@ class HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
         if (addressRes.isNotEmpty) {
           final defaultAddress = Map<String, dynamic>.from(addressRes.first);
           final city = (defaultAddress['city'] as String? ?? '').trim();
-          final governorate = (defaultAddress['governorate'] as String? ?? '').trim();
+          final governorate = (defaultAddress['governorate'] as String? ?? '')
+              .trim();
           final area = (defaultAddress['area'] as String? ?? '').trim();
           final lat = (defaultAddress['latitude'] as num?)?.toDouble();
           final lng = (defaultAddress['longitude'] as num?)?.toDouble();
 
           if (city.isNotEmpty || (lat != null && lng != null)) {
-            debugPrint('📍 استخدام العنوان المسجل للعميل (المرحلة 2): $city - $governorate');
+            debugPrint(
+              '📍 استخدام العنوان المسجل للعميل (المرحلة 2): $city - $governorate',
+            );
             await storeProvider.fetchStoresByAddress(
               city: city,
               governorate: governorate.isNotEmpty ? governorate : null,
@@ -246,7 +312,9 @@ class HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
     if (!loadedStores) {
       if (!locationProvider.hasLocation) {
         final gotLocation = await locationProvider.getCurrentLocation();
-        debugPrint('📍 محاولة الحصول على الموقع عبر GPS (المرحلة 1): $gotLocation');
+        debugPrint(
+          '📍 محاولة الحصول على الموقع عبر GPS (المرحلة 1): $gotLocation',
+        );
       }
 
       if (!mounted) return;
@@ -267,7 +335,9 @@ class HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
     if (!mounted) return;
 
     if (loadedStores && storeProvider.nearbyStores.isNotEmpty) {
-      debugPrint('🏪 المتاجر المتاحة في النطاق: ${storeProvider.nearbyStores.length}');
+      debugPrint(
+        '🏪 المتاجر المتاحة في النطاق: ${storeProvider.nearbyStores.length}',
+      );
       debugPrint('🏪 المتاجر المميزة: ${storeProvider.featuredStores.length}');
 
       final allowedStoreIds = storeProvider.nearbyStores
@@ -364,7 +434,7 @@ class HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
     if (_isRefreshing) return;
     setState(() => _isRefreshing = true);
     try {
-      await _refreshData();
+      await Future.wait([_refreshData(), _loadMarketingConfig()]);
     } finally {
       if (mounted) {
         setState(() => _isRefreshing = false);
@@ -405,14 +475,24 @@ class HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
 
     // If custom action URL is provided, prioritize it
     if (actionUrl != null && actionUrl.isNotEmpty) {
-      // You can add custom URL handling here (e.g., launch URL)
-      debugPrint('Custom action URL: $actionUrl');
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text('رابط مخصص: $actionUrl'),
-          duration: const Duration(seconds: 2),
-        ),
-      );
+      final uri = Uri.tryParse(actionUrl);
+      if (uri != null &&
+          const ['https', 'http'].contains(uri.scheme) &&
+          uri.host.isNotEmpty &&
+          uri.userInfo.isEmpty) {
+        try {
+          if (await launchUrl(uri, mode: LaunchMode.externalApplication)) {
+            return;
+          }
+        } catch (error) {
+          debugPrint('Unable to open banner link: $error');
+        }
+      }
+      if (mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(const SnackBar(content: Text('تعذّر فتح رابط البانر')));
+      }
       return;
     }
 
@@ -556,7 +636,26 @@ class HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
 
             return RefreshIndicator(
               onRefresh: _handleRefresh,
-              child: showLocationRequired
+              child: _maintenanceMode
+                  ? LayoutBuilder(
+                      builder: (context, constraints) => SingleChildScrollView(
+                        physics: const AlwaysScrollableScrollPhysics(),
+                        child: ConstrainedBox(
+                          constraints: BoxConstraints(
+                            minHeight: constraints.maxHeight,
+                          ),
+                          child: Center(
+                            child: _buildCenteredStateMessage(
+                              icon: Icons.build_circle_outlined,
+                              title: 'التطبيق تحت الصيانة',
+                              message: 'يرجى المحاولة مرة أخرى لاحقًا.',
+                              actions: [],
+                            ),
+                          ),
+                        ),
+                      ),
+                    )
+                  : showLocationRequired
                   ? LayoutBuilder(
                       builder: (context, constraints) {
                         return SingleChildScrollView(
@@ -606,28 +705,7 @@ class HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
                             // Search Bar
                             SliverToBoxAdapter(child: _buildSearchBar()),
 
-                            // Banner Slider
-                            SliverToBoxAdapter(child: _buildBannerSlider()),
-
-                            // Location Required Banner
-                            SliverToBoxAdapter(
-                              child: _buildLocationRequiredBanner(),
-                            ),
-
-                            // Today's Deals — عروض اليوم
-                            SliverToBoxAdapter(child: _buildTodayDeals()),
-
-                            // Featured Stores
-                            SliverToBoxAdapter(child: _buildFeaturedStores()),
-
-                            // Categories
-                            SliverToBoxAdapter(child: _buildCategories()),
-
-                            // New Products
-                            SliverToBoxAdapter(child: _buildNewProducts()),
-
-                            // Featured Products (Best Sellers)
-                            SliverToBoxAdapter(child: _buildFeaturedProducts()),
+                            ..._homeSlivers(),
 
                             // Bottom spacing for navigation bar
                             const SliverToBoxAdapter(
@@ -641,6 +719,63 @@ class HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
           },
         ),
       ),
+    );
+  }
+
+  Iterable<Widget> _homeSlivers() sync* {
+    final blocks = _homeBlocks;
+    if (blocks == null) {
+      yield SliverToBoxAdapter(child: _buildBannerSlider());
+      yield SliverToBoxAdapter(child: _buildLocationRequiredBanner());
+      for (final type in _defaultBlocks.skip(1)) {
+        yield SliverToBoxAdapter(child: _buildConfiguredBlock({'type': type}));
+      }
+      return;
+    }
+
+    yield SliverToBoxAdapter(child: _buildLocationRequiredBanner());
+    for (final (index, block) in blocks.indexed) {
+      if (block['enabled'] != false) {
+        yield SliverToBoxAdapter(
+          key: ValueKey((block['type'], index)),
+          child: _buildConfiguredBlock(block),
+        );
+      }
+    }
+  }
+
+  Widget _buildConfiguredBlock(Map<String, dynamic> block) {
+    final theme = Theme.of(context);
+    final title = block['title'] is String ? block['title'] as String : '';
+    final type = block['type'];
+    final content = switch (type) {
+      'banners' => _buildBannerSlider(),
+      'today_deals' => _buildTodayDeals(),
+      'featured_stores' => _buildFeaturedStores(),
+      'categories' => _buildCategories(),
+      'new_products' => _buildNewProducts(),
+      'featured_products' => _buildFeaturedProducts(),
+      'text' => Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+        child: Text(block['text'] is String ? block['text'] as String : ''),
+      ),
+      'spacer' => SizedBox(
+        height: block['spacing'] is num
+            ? (block['spacing'] as num).clamp(0, 160).toDouble()
+            : 16,
+      ),
+      _ => const SizedBox.shrink(),
+    };
+    if (title.isEmpty || type == 'spacer') return content;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+          child: Text(title, style: theme.textTheme.titleLarge),
+        ),
+        if (type != 'heading') content,
+      ],
     );
   }
 

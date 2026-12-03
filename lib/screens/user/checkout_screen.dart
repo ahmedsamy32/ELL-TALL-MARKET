@@ -3898,6 +3898,7 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
           'store_id': storeId,
           'store_name': storeName,
           'items': storeItems,
+          'subtotal': storeSubtotal,
           'delivery_fee': deliveryFee,
           'cash_fee': cashFee,
           'tax_amount': taxAmount,
@@ -3905,6 +3906,42 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
           'discount_amount': storeDiscount,
           'coupon_code': storeCouponCode,
         });
+      }
+
+      final preferences = await _supabase
+          .from('settings')
+          .select('setting_key, setting_value')
+          .inFilter('setting_key', [
+            'app_maintenance_mode',
+            'app_minimum_order_amount',
+            'app_payment_cash_enabled',
+          ]);
+      final orderPreferences = {
+        for (final row in preferences) row['setting_key']: row['setting_value'],
+      };
+      final minimum = double.tryParse(
+        orderPreferences['app_minimum_order_amount'] as String? ?? '',
+      );
+      if (orderPreferences['app_maintenance_mode'] == 'true') {
+        throw const FormatException('التطبيق تحت الصيانة حاليًا.');
+      }
+      if (orderPreferences['app_payment_cash_enabled'] == 'false') {
+        throw const FormatException('الدفع النقدي غير متاح حاليًا.');
+      }
+      if (minimum != null && minimum.isFinite && minimum > 0) {
+        final minimumInCents = (minimum * 100).round();
+        final belowMinimum = storeOrders
+            .where(
+              (draft) =>
+                  ((draft['subtotal'] as num) * 100).round() < minimumInCents,
+            )
+            .map((draft) => draft['store_name'])
+            .join('، ');
+        if (belowMinimum.isNotEmpty) {
+          throw FormatException(
+            'الحد الأدنى للطلب ${minimum.toStringAsFixed(2)} ج.م لكل متجر. أضف أصنافًا من $belowMinimum.',
+          );
+        }
       }
 
       final insufficientStores = <String>[];
@@ -4099,7 +4136,7 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
       }
     } catch (e) {
       if (mounted) {
-        String errorMessage = 'حدث خطأ: $e';
+        String errorMessage = e is FormatException ? e.message : 'حدث خطأ: $e';
 
         // رسالة خطأ مخصصة لمشكلة RLS
         if (e.toString().contains('row-level security')) {

@@ -43,7 +43,7 @@
   const decimal = (object, field) => Number(text(object, field));
   const labelsForOrders = "id, order_number, client_id, client_phone, store_id, status, total_amount, delivery_fee, delivery_address, captain_id, delivery_company_id, created_at, updated_at, store:stores!store_id(name), client:profiles!client_id(full_name, phone)";
   const invoiceOrderColumns = labelsForOrders + ", tax_amount, discount_amount, payment_method, payment_status, merchant:merchants!merchant_id(name, store_name)";
-  const invoiceItemColumns = "id, product_name, product_price, quantity, total_price, selected_options, product:products!product_id(warehouse_code, store:stores!store_id(name, merchant:merchants!merchant_id(name, store_name)))";
+  const invoiceItemColumns = "id, product_name, product_price, quantity, total_price, selected_options, product:products!product_id(store:stores!store_id(name, merchant:merchants!merchant_id(name, store_name)))";
   const invoiceActionLabel = '<i class="fa-solid fa-print" aria-hidden="true"></i> طباعة الفاتورة';
   const companyColumns = "id, company_name, company_name_en, admin_id, owner_name, owner_email, owner_phone, owner_image_path, governorate, city, address, latitude, longitude, commission_rate, is_active, updated_at";
   const zoneColumns = "id, governorate, city, area, fee, minimum_order_amount, estimated_minutes, is_active, updated_at";
@@ -590,14 +590,22 @@
     const itemRows = items.map(item => {
       const store = item.product?.store;
       const merchant = store?.merchant?.name || store?.merchant?.store_name || store?.name || storeName;
-      return `<tr><td><strong>${html(item.product_name)}</strong><small>${html(readableOptions(item.selected_options))}</small></td>
-        <td><bdi>${html(item.product?.warehouse_code || "—")}</bdi></td><td>${html(merchant || "—")}</td>
-        <td>${format(item.quantity)}</td><td>${money(item.product_price)}</td><td>${money(item.total_price)}</td></tr>`;
+      const options = readableOptions(item.selected_options);
+      return `<tr>
+        <td>
+          <strong class="admin-invoice-item-name">${html(item.product_name)}</strong>
+          ${options ? `<small class="admin-invoice-item-options">${html(options)}</small>` : ""}
+        </td>
+        <td>${html(merchant || "—")}</td>
+        <td>${format(item.quantity)}</td>
+        <td>${money(item.product_price)}</td>
+        <td>${money(item.total_price)}</td>
+      </tr>`;
     }).join("");
     const subtotal = Math.max(0, numeric(order.total_amount) - numeric(order.delivery_fee) - numeric(order.tax_amount) + numeric(order.discount_amount));
     return `<article class="admin-order-invoice" lang="ar" dir="rtl">
       <header class="admin-invoice-header"><img src="logo.png" alt="" width="56" height="56"><div><h1>سوق التل</h1>
-        <p>فاتورة طلب التطبيق <bdi>#${html(orderNumber(order))}</bdi></p></div></header>
+        <p>فاتورة طلب <bdi>#${html(orderNumber(order))}</bdi></p></div></header>
       <div class="admin-invoice-facts">${detailList([
         ["وقت الطلب", when(order.created_at)], ["المتجر", storeName],
         ["طريقة الدفع", paymentMethod[order.payment_method] || order.payment_method],
@@ -605,9 +613,9 @@
         ["العميل", order.client?.full_name], ["الهاتف", order.client_phone || order.client?.phone],
         ["العنوان", order.delivery_address], ["المنطقة", zone]
       ])}</div>
-      <table class="admin-invoice-items"><thead><tr><th>الصنف</th><th>كود المخزن</th><th>التاجر</th>
+      <table class="admin-invoice-items"><thead><tr><th>الصنف</th><th>التاجر</th>
         <th>الكمية</th><th>سعر الوحدة</th><th>الإجمالي</th></tr></thead>
-        <tbody>${itemRows || '<tr><td colspan="6">لا توجد أصناف مسجلة.</td></tr>'}</tbody></table>
+        <tbody>${itemRows || '<tr><td colspan="5">لا توجد أصناف مسجلة.</td></tr>'}</tbody></table>
       <div class="admin-invoice-totals">${detailList([
         ["قيمة المنتجات", money(subtotal)], ["رسوم التوصيل", money(order.delivery_fee)],
         ["الخصم", money(order.discount_amount)], ["الضريبة", money(order.tax_amount)], ["الإجمالي", money(order.total_amount)]
