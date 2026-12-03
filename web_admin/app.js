@@ -1015,17 +1015,6 @@ function warehouseProductFields(prefix) {
   };
 }
 
-function renderExpiryBadge(expiryDate, today) {
-  const daysLeft = (Date.parse(expiryDate) - today) / 86400000;
-  if (!Number.isFinite(daysLeft)) return "";
-  const expired = daysLeft < 0;
-  const soon = !expired && daysLeft <= 30;
-  const badgeClass = expired ? "badge-expiry-expired" : soon ? "badge-expiry-soon" : "badge-expiry-date";
-  const label = expired ? "منتهي الصلاحية" : soon ? "ينتهي قريباً" : "الصلاحية";
-  const date = escapeHtml(expiryDate);
-  return `<span class="meta-tag ${badgeClass}">${label} <time datetime="${date}" dir="ltr">${date}</time></span>`;
-}
-
 // Render Inventory Table
 function renderInventoryTable(items) {
   const tbody = document.getElementById("inventoryTbody");
@@ -1036,7 +1025,6 @@ function renderInventoryTable(items) {
     return;
   }
 
-  const today = Date.parse(cairoDateKey());
   tbody.innerHTML = items.map(p => {
     const qty = p.stock_quantity ?? 0;
     const badgeClass = qty > 10 ? "badge-success" : qty > 0 ? "badge-warning" : "badge-danger";
@@ -1049,10 +1037,12 @@ function renderInventoryTable(items) {
     const size = cf.size || cf.volume || cf.weight || p.size || '';
     const mainBarcode = p.barcode || cf.local_barcode || cf.international_barcode || '';
     const isLocal = mainBarcode.startsWith("200");
-    const serial = cf.serial_number || '';
-    const color = cf.color || '';
-    const warranty = cf.warranty || '';
-    const origin = cf.country_of_origin || '';
+    const badges = [
+      brand ? `<span class="meta-tag badge-brand" title="البراند / الماركة"><i class="fa-solid fa-award" aria-hidden="true"></i> ${escapeHtml(brand)}</span>` : "",
+      size ? `<span class="meta-tag badge-size" title="المقاس / الحجم"><i class="fa-solid fa-ruler-combined" aria-hidden="true"></i> ${escapeHtml(size)}</span>` : "",
+      p.sku ? `<span class="meta-tag badge-sku" title="كود الصنف بالمخزن">SKU <bdi>${escapeHtml(p.sku)}</bdi></span>` : "",
+      warehouseCodeBadge(p.warehouse_code)
+    ].join("");
 
     return `
       <tr>
@@ -1072,19 +1062,8 @@ function renderInventoryTable(items) {
                 : ''}
             </div>
             <div class="inventory-product-details">
-              <strong>${p.name || ''}</strong>
-              <div class="product-desc-text">${p.description || ''}</div>
-              <div class="meta-tags-container">
-                ${p.sku ? `<span class="meta-tag badge-sku" title="كود الصنف بالمخزن">SKU <bdi>${escapeHtml(p.sku)}</bdi></span>` : ''}
-                ${warehouseCodeBadge(p.warehouse_code)}
-                ${renderExpiryBadge(p.expiry_date, today)}
-                ${brand ? `<span class="meta-tag badge-brand" title="البراند / الماركة"><i class="fa-solid fa-award"></i> ${brand}</span>` : ''}
-                ${size ? `<span class="meta-tag badge-size" title="المقاس / الحجم"><i class="fa-solid fa-ruler-combined"></i> ${size}</span>` : ''}
-                ${serial ? `<span class="meta-tag badge-serial" title="السيريال نمبر / الموديل"><i class="fa-solid fa-microchip"></i> SN: ${serial}</span>` : ''}
-                ${color ? `<span class="meta-tag badge-size" title="اللون"><i class="fa-solid fa-palette"></i> ${color}</span>` : ''}
-                ${warranty ? `<span class="meta-tag badge-brand" title="الضمان"><i class="fa-solid fa-shield-halved"></i> ${warranty}</span>` : ''}
-                ${origin ? `<span class="meta-tag badge-global-barcode" title="بلد المنشأ"><i class="fa-solid fa-earth-americas"></i> ${origin}</span>` : ''}
-              </div>
+              <strong>${escapeHtml(p.name || "")}</strong>
+              ${badges ? `<div class="meta-tags-container">${badges}</div>` : ""}
             </div>
           </div>
         </td>
