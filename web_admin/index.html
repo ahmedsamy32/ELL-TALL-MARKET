@@ -364,10 +364,11 @@
     <section id="catalogCategoriesTab" class="tab-content catalog-finance-view" data-catalog-view="categories" aria-labelledby="catalogCategoriesTabTitle">
       <header class="dashboard-heading">
         <h1 id="catalogCategoriesTabTitle">إدارة الأقسام</h1>
-        <div class="table-actions"><button type="button" class="btn btn-outline btn-sm" data-catalog-action="refresh">تحديث</button><button type="button" class="btn btn-primary btn-sm" data-catalog-action="new">إضافة قسم</button></div>
+        <div class="table-actions"><button type="button" class="btn btn-outline btn-sm" data-catalog-action="refresh">تحديث</button><button type="button" class="btn btn-primary btn-sm" data-catalog-action="new">إضافة قسم</button><button type="button" class="btn btn-secondary btn-sm" data-catalog-action="store-section-new">إضافة قسم فرعي لمتجر</button></div>
       </header>
       <form class="form-grid delivery-filters" aria-label="خيارات التصفية">
         <label class="form-group">بحث<input type="search" name="search" placeholder="اسم القسم"></label>
+        <label class="form-group">متجر القسم الفرعي<select name="section_store"><option value="">كل المتاجر</option></select></label>
         <div class="table-actions"><button class="btn btn-primary btn-sm" type="submit">تطبيق الفلاتر</button></div>
       </form>
       <p class="dashboard-status" data-catalog-status role="status"></p>
@@ -377,6 +378,15 @@
           <tbody data-catalog-rows></tbody>
         </table>
       </div>
+      <section aria-labelledby="catalogStoreSectionsHeading">
+        <h2 id="catalogStoreSectionsHeading">الأقسام الفرعية للمتاجر</h2>
+        <div class="table-responsive" role="region" aria-labelledby="catalogStoreSectionsHeading" tabindex="0">
+          <table class="delivery-admin-table">
+            <thead><tr><th scope="col">المتجر</th><th scope="col">القسم الفرعي</th><th scope="col">الحالة</th><th scope="col">الإجراءات</th></tr></thead>
+            <tbody data-catalog-store-sections></tbody>
+          </table>
+        </div>
+      </section>
     </section>
 
     <section id="catalogUsersTab" class="tab-content catalog-finance-view" data-catalog-view="users" aria-labelledby="catalogUsersTabTitle">
@@ -644,9 +654,12 @@
 
           <div class="form-group">
             <label for="productSubCategory"><i class="fa-solid fa-layer-group"></i> الفئة الفرعية / القسم الداخلي</label>
-            <select id="productSubCategory" aria-describedby="productSectionNotice">
-              <option value="">-- اختر أو يُحدد تلقائياً --</option>
-            </select>
+            <div class="input-with-action">
+              <select id="productSubCategory" aria-describedby="productSectionNotice">
+                <option value="">-- اختر أو يُحدد تلقائياً --</option>
+              </select>
+              <button type="button" class="btn btn-secondary btn-sm" id="btnAddProductSubCategory" onclick="promptAddSubCategory('product')" title="إضافة قسم فرعي جديد" aria-label="إضافة قسم فرعي جديد"><i class="fa-solid fa-plus" aria-hidden="true"></i></button>
+            </div>
             <small id="productSectionNotice" role="status"></small>
           </div>
 
@@ -1216,9 +1229,12 @@
 
           <div class="form-group">
             <label for="modalEditSubCategory"><i class="fa-solid fa-layer-group"></i> الفئة الفرعية / القسم الداخلي</label>
-            <select id="modalEditSubCategory" aria-describedby="modalEditSectionNotice" disabled>
-              <option value="">اختر المتجر أولًا</option>
-            </select>
+            <div class="input-with-action">
+              <select id="modalEditSubCategory" aria-describedby="modalEditSectionNotice" disabled>
+                <option value="">اختر المتجر أولًا</option>
+              </select>
+              <button type="button" class="btn btn-secondary btn-sm" id="btnAddModalSubCategory" onclick="promptAddSubCategory('modalEdit')" title="إضافة قسم فرعي جديد" aria-label="إضافة قسم فرعي جديد"><i class="fa-solid fa-plus" aria-hidden="true"></i></button>
+            </div>
             <small id="modalEditSectionNotice" role="status"></small>
           </div>
 

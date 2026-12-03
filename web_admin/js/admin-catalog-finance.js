@@ -121,9 +121,10 @@
   }
 
   function fillTable(view, data, cells) {
-    view.node.querySelector("[data-catalog-rows]").innerHTML = data.length
+    const body = view.node.querySelector("[data-catalog-rows]");
+    body.innerHTML = data.length
       ? data.map((row, index) => rowMarkup(cells(row, index))).join("")
-      : `<tr><td class="empty-table-cell" colspan="${view.node.querySelectorAll("th").length}">لا توجد بيانات مطابقة</td></tr>`;
+      : `<tr><td class="empty-table-cell" colspan="${body.closest("table").querySelectorAll("thead th").length}">لا توجد بيانات مطابقة</td></tr>`;
   }
 
   const sortByName = (list, key = "name") => list.sort((a, b) => String(a[key] || "").localeCompare(String(b[key] || ""), "ar"));
@@ -181,10 +182,24 @@
   }
 
   async function loadCategories(view, signal) {
-    const term = text(new FormData(view.form), "search");
-    const all = await lookup("categories", "id, name, description, image_url, icon, display_order, is_active", signal);
+    const filters = new FormData(view.form);
+    const term = text(filters, "search").toLowerCase();
+    const normalizedTerm = normalizeSectionName(term);
+    const storeId = text(filters, "section_store");
+    const [all, stores, storeSections] = await Promise.all([
+      lookup("categories", "id, name, description, image_url, icon, display_order, is_active", signal),
+      lookup("stores", "id, name", signal),
+      collect(() => {
+        const query = supabase.from("store_sections").select("id, store_id, name, is_active, display_order, updated_at");
+        return storeId ? query.eq("store_id", storeId) : query;
+      }, signal)
+    ]);
     all.sort((a, b) => Number(a.display_order) - Number(b.display_order) || a.name.localeCompare(b.name, "ar"));
-    return { list: all.filter(category => !term || category.name.toLowerCase().includes(term.toLowerCase())), all };
+    return {
+      list: all.filter(category => !term || category.name.toLowerCase().includes(term)),
+      stores: sortByName(stores),
+      storeSections: storeSections.filter(section => !normalizedTerm || normalizeSectionName(section.name).includes(normalizedTerm))
+    };
   }
 
   function renderCategories(view, data) {
@@ -194,6 +209,20 @@
       badge(category.is_active ? "مفعّل" : "مخفي", category.is_active ? "success" : "warning"),
       actions(button("edit", "تعديل", category.id), button("delete", "حذف", category.id, "danger"))
     ]);
+    const stores = new Map(data.stores.map(store => [store.id, store.name]));
+    refill(view.form.elements.section_store, "كل المتاجر", [...stores]);
+    const sections = data.storeSections.sort((a, b) =>
+      (stores.get(a.store_id) || "").localeCompare(stores.get(b.store_id) || "", "ar")
+      || a.display_order - b.display_order || a.name.localeCompare(b.name, "ar")
+    );
+    view.node.querySelector("[data-catalog-store-sections]").innerHTML = sections.length
+      ? sections.map(section => rowMarkup([
+          e(stores.get(section.store_id) || "—"),
+          e(section.name),
+          badge(section.is_active ? "مفعّل" : "مخفي", section.is_active ? "success" : "warning"),
+          actions(button("store-section-edit", "تعديل", section.id), button("store-section-delete", "حذف", section.id, "danger"))
+        ])).join("")
+      : '<tr><td class="empty-table-cell" colspan="4">لا توجد أقسام فرعية مطابقة</td></tr>';
   }
 
   async function loadUsers(view, signal) {
@@ -306,6 +335,24 @@
       field("رابط الصورة", "image_url", category.image_url, "url") +
       field("رفع صورة أو أيقونة", "image", "", "file", 'accept="image/png,image/jpeg,image/webp,image/gif"') +
       textarea("الوصف", "description", category.description)), { view, record: category });
+  }
+
+  function storeSectionEditor(view, section = {}) {
+    const stores = view.data?.stores || [];
+    if (!stores.length && !section.id) {
+      alertFor(view, "حمّل قائمة المتاجر أولًا لإضافة قسم فرعي.", true);
+      return;
+    }
+    const entries = stores.map(store => [store.id, store.name]);
+    open(section.id ? "تعديل قسم فرعي" : "إضافة قسم فرعي لمتجر", form("store-section",
+      select("المتجر", "store_id", [["", "اختر المتجر"], ...entries], section.store_id, section.id ? "disabled" : "required") +
+      field("اسم القسم الفرعي", "name", section.name, "text", "required")), { view, record: section });
+  }
+
+  function deleteStoreSectionDialog(view, section) {
+    open("حذف «" + section.name + "»", form("delete-store-section",
+      "<p>سيُحذف القسم الفرعي وتُزال علاقته بالمنتجات المرتبطة به.</p>", "تأكيد الحذف"),
+      { view, record: section });
   }
 
   function userEditor(view, user = {}) {
@@ -462,6 +509,31 @@
     await window.loadCategories();
   }
 
+  async function saveStoreSection(data, record) {
+    const storeId = record.store_id || text(data, "store_id");
+    const name = text(data, "name").replace(/\s+/g, " ");
+    const normalizedName = normalizeSectionName(name);
+    if (!storeId || !normalizedName) throw new Error("اختر المتجر وأدخل اسم القسم الفرعي.");
+    if (record.id) {
+      if (name === record.name) return;
+      const sections = await fetchStoreSections(storeId);
+      if (sections.some(section => section.id !== record.id && normalizeSectionName(section.name) === normalizedName)) {
+        throw new Error("يوجد قسم فرعي بهذا الاسم في المتجر المختار.");
+      }
+      await write(supabase.from("store_sections").update({ name, updated_at: new Date().toISOString() })
+        .eq("id", record.id).eq("store_id", storeId).eq("name", record.name), record.updated_at);
+    } else {
+      await resolveStoreSectionId(storeId, name);
+    }
+    await refreshStoreSectionForms(storeId);
+  }
+
+  async function deleteStoreSection(record) {
+    await write(supabase.from("store_sections").delete()
+      .eq("id", record.id).eq("store_id", record.store_id).eq("name", record.name), record.updated_at);
+    await refreshStoreSectionForms(record.store_id);
+  }
+
   async function saveUser(data, record) {
     const name = text(data, "full_name");
     const role = record.id === session ? record.role : text(data, "role");
@@ -522,6 +594,8 @@
 
   const submitters = {
     category: (data, state) => saveCategory(data, state.record),
+    "store-section": (data, state) => saveStoreSection(data, state.record),
+    "delete-store-section": (data, state) => deleteStoreSection(state.record),
     user: (data, state) => saveUser(data, state.record),
     tier: (data, state) => saveTier(data, state.record),
     settings: data => saveSettings(data),
@@ -622,6 +696,11 @@
         await load(view);
       } else if (action === "new" && view.key === "products") {
         document.querySelector('[data-tab="addProductTab"]').click();
+      } else if (view.key === "categories" && action.startsWith("store-section-")) {
+        const section = view.data?.storeSections.find(row => row.id === control.dataset.catalogRecord);
+        if (action === "store-section-new") storeSectionEditor(view);
+        else if (action === "store-section-edit" && section) storeSectionEditor(view, section);
+        else if (action === "store-section-delete" && section) deleteStoreSectionDialog(view, section);
       } else if (action === "new" || action === "edit" && record) {
         editors[view.key]?.(view, record);
       } else if (action === "product-edit" && record) {
@@ -721,6 +800,10 @@
       view.selected.clear();
       view.form?.reset();
       view.node.querySelector("[data-catalog-rows]").replaceChildren();
+      if (view.key === "categories") {
+        view.node.querySelector("[data-catalog-store-sections]").replaceChildren();
+        refill(view.form.elements.section_store, "كل المتاجر", []);
+      }
       if (view.key === "products") {
         refill(view.form.elements.store, "كل المتاجر", []);
         refill(view.form.elements.category, "كل الأقسام", []);

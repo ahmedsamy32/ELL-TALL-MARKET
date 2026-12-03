@@ -43,7 +43,6 @@
   const decimal = (object, field) => Number(text(object, field));
   const labelsForOrders = "id, order_number, client_id, client_phone, store_id, status, total_amount, delivery_fee, delivery_address, captain_id, delivery_company_id, created_at, updated_at, store:stores!store_id(name), client:profiles!client_id(full_name, phone)";
   const invoiceOrderColumns = labelsForOrders + ", tax_amount, discount_amount, payment_method, delivery_notes, merchant:merchants!merchant_id(name, store_name)";
-  const invoiceItemColumns = "*, product:products!product_id(warehouse_code, store:stores!store_id(name, merchant:merchants!merchant_id(name, store_name)))";
   const invoiceMarketUrl = "https://eltal-market.com/market/";
   const invoiceActionLabel = '<i class="fa-solid fa-print" aria-hidden="true"></i> طباعة الفاتورة';
   const companyColumns = "id, company_name, company_name_en, admin_id, owner_name, owner_email, owner_phone, owner_image_path, governorate, city, address, latitude, longitude, commission_rate, is_active, updated_at";
@@ -594,7 +593,7 @@
     }).join("")}</dl>`;
   }
 
-  const invoiceTypeSeparator = /(?:\s*[·|]\s*)?النوع\s*[:：]\s*/u;
+  const invoiceTypeSeparator = /(?:\s*[·|–—-]\s*)?النوع\s*[:：]\s*/u;
 
   const invoiceOptionSeparator = /[·|\r\n]/u;
 
@@ -622,20 +621,13 @@
     const storeName = order.store?.name || order.merchant?.store_name || order.merchant?.name;
     const notes = order.delivery_notes?.trim();
     const itemRows = items.map(item => {
-      const store = item.product?.store;
-      const merchant = store?.merchant?.name || store?.merchant?.store_name || store?.name || storeName;
-      const warehouseCode = item.product?.warehouse_code?.trim();
       const [productName, typeInName] = String(item.product_name ?? "").split(invoiceTypeSeparator, 2);
       const variant = invoiceVariantLabel(item.variant_name) || invoiceVariantLabel(item.selected_variant)
         || invoiceVariantLabel(item.options) || invoiceVariantLabel(item.selected_options)
         || typeInName?.split(invoiceOptionSeparator, 1)[0].trim();
 
       return `<tr>
-        <th scope="row">
-          <strong>${html(productName.trim() || "—")}</strong>
-          ${merchant ? `<small>${html(merchant)}</small>` : ""}
-          ${warehouseCode ? `<small>كود المخزن <bdi dir="ltr">${html(warehouseCode)}</bdi></small>` : ""}
-        </th>
+        <th scope="row"><strong>${html(productName.trim() || "—")}</strong></th>
         <td>${html(variant || "—")}</td>
         <td>${format(item.quantity)}</td>
         <td>${money(item.product_price)}</td>
@@ -715,7 +707,7 @@
     try {
       const [[record], items] = await Promise.all([
         rows(supabase.from("orders").select(invoiceOrderColumns).eq("id", orderId).limit(1)),
-        collect(() => supabase.from("order_items").select(invoiceItemColumns).eq("order_id", orderId))
+        collect(() => supabase.from("order_items").select("*").eq("order_id", orderId))
       ]);
       if (invoiceRequest !== request) return;
       if (!record) throw new Error("الطلب غير موجود.");

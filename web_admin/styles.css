@@ -661,7 +661,7 @@ body {
 @page app-order-invoice {
   /* The printer driver supplies the roll width and page length. */
   size: auto !important;
-  margin: 2mm 3mm !important;
+  margin: 4mm 3mm !important;
 }
 
 @media print {
@@ -684,6 +684,9 @@ body {
     inline-size: 72mm;
     max-inline-size: 100%;
     margin-inline: auto;
+    padding-top: 2mm;
+    padding-bottom: 6mm;
+    break-inside: avoid;
     background: #fff;
     color: #000 !important;
     font: 9pt/1.4 "Cairo", Tahoma, Arial, sans-serif;
@@ -816,12 +819,6 @@ body {
 
   .thermal-inv-table tr > :nth-child(n+3) {
     text-align: center;
-  }
-
-  .thermal-inv-table th[scope="row"] small {
-    display: block;
-    font-size: 0.9em;
-    font-weight: 400;
   }
 
   .thermal-inv-totals td {

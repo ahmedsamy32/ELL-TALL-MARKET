@@ -623,7 +623,7 @@ async function resolveStoreSectionId(storeId, name) {
   return data;
 }
 
-function loadStoreSectionsForSelect(prefix = "product", product = null, defaultChoice = null) {
+function loadStoreSectionsForSelect(prefix = "product", product = null, defaultChoice = null, preferredId = null) {
   const state = sectionForms[prefix];
   const { select, supplier, notice } = state;
   const storeId = supplier.value;
@@ -632,12 +632,13 @@ function loadStoreSectionsForSelect(prefix = "product", product = null, defaultC
   const loadToken = Symbol();
   state.loadToken = loadToken;
   state.sections = [];
-  state.manual = Boolean(saved || defaultChoice);
+  state.manual = Boolean(saved || defaultChoice || preferredId);
   state.saved = saved;
   state.defaultChoice = defaultChoice;
   state.pending = null;
   state.failed = false;
   notice.textContent = "";
+  notice.classList.remove("badge-success");
   if (!storeId && prefix === "product") {
     suggestFormSection(prefix);
     if (defaultChoice) select.value = sectionOptionValue(defaultChoice);
@@ -664,7 +665,8 @@ function loadStoreSectionsForSelect(prefix = "product", product = null, defaultC
       ...state.sections.map(section => new Option(section.name, sectionOptionValue(section)))
     );
     select.disabled = state.sections.length === 0;
-    const selected = saved || existingChoice || defaultChoice;
+    const preferred = state.sections.find(section => section.id === preferredId);
+    const selected = saved || preferred || existingChoice || defaultChoice;
     if (selected) {
       select.value = sectionOptionValue(selected);
       if (!select.value) {
@@ -672,6 +674,7 @@ function loadStoreSectionsForSelect(prefix = "product", product = null, defaultC
         notice.textContent = "القسم المحفوظ غير متاح في القائمة. سيبقى مرتبطًا بالسلعة حتى تختار قسمًا آخر.";
       }
     } else {
+      state.manual = false;
       suggestFormSection(prefix);
     }
   }).catch(error => {
@@ -696,6 +699,7 @@ function initSectionForm(prefix) {
     state.saved = null;
     state.defaultChoice = state.sections.find(section => !section.id && sectionOptionValue(section) === select.value) || null;
     notice.textContent = "";
+    notice.classList.remove("badge-success");
   });
   const nameInput = document.getElementById(prefix + "Name");
   nameInput.addEventListener("input", debounce(() => {
@@ -703,6 +707,72 @@ function initSectionForm(prefix) {
     if (prefix === "product") smartAutoFill(nameInput.value, prefix);
   }, 350));
   loadStoreSectionsForSelect(prefix);
+}
+
+function refreshStoreSectionForms(storeId, selection = {}) {
+  return Promise.all(Object.entries(sectionForms).map(([prefix, state]) => {
+    if (state.supplier.value !== storeId) return;
+    const selected = state.manual && state.sections.find(section => sectionOptionValue(section) === state.select.value);
+    const preferredId = selection.prefix === prefix ? selection.id : (selected?.id || state.saved?.id);
+    return loadStoreSectionsForSelect(prefix, null, state.defaultChoice, preferredId);
+  }));
+}
+
+async function promptAddSubCategory(prefix) {
+  const state = sectionForms[prefix];
+  if (!state || state.adding) return;
+
+  const { supplier, select, notice } = state;
+  const storeId = supplier.value;
+  if (!storeId) {
+    alert("اختر المورّد/المتجر أولًا لإضافة قسم فرعي.");
+    return;
+  }
+
+  const input = prompt("أدخل اسم القسم الفرعي / الداخلي الجديد (مثال: بسكويت وويفر):");
+  if (input === null) return;
+  const name = input.trim().replace(/\s+/g, " ");
+  const normalizedName = normalizeSectionName(name);
+  if (!normalizedName) {
+    alert("أدخل اسم القسم الفرعي.");
+    return;
+  }
+
+  const userId = currentUser?.id;
+  const token = state.loadToken;
+  const isCurrent = () => currentUser?.id === userId && supplier.value === storeId && state.loadToken === token;
+  const button = document.getElementById(prefix === "product" ? "btnAddProductSubCategory" : "btnAddModalSubCategory");
+  state.adding = true;
+  button.disabled = true;
+  try {
+    await state.pending;
+    if (!isCurrent()) return;
+    const existing = state.sections.find(section => section.id && normalizeSectionName(section.name) === normalizedName);
+    if (existing) {
+      select.value = existing.id;
+      select.disabled = false;
+      state.manual = true;
+      state.saved = null;
+      state.defaultChoice = null;
+      notice.textContent = "تم اختيار القسم الفرعي الموجود.";
+      notice.classList.add("badge-success");
+      return;
+    }
+
+    const id = await resolveStoreSectionId(storeId, name);
+    if (currentUser?.id !== userId) return;
+    const selectInForm = isCurrent();
+    await refreshStoreSectionForms(storeId, selectInForm ? { prefix, id } : {});
+    if (selectInForm && currentUser?.id === userId && supplier.value === storeId && select.value === id) {
+      notice.textContent = "تم حفظ القسم الفرعي واختياره.";
+      notice.classList.add("badge-success");
+    }
+  } catch (error) {
+    if (isCurrent()) alert("تعذّر حفظ القسم الفرعي. " + (error.message || ""));
+  } finally {
+    state.adding = false;
+    button.disabled = false;
+  }
 }
 
 async function resolveProductSection(prefix, storeId, { name, description, brand }) {
@@ -1807,7 +1877,12 @@ function initFormListeners() {
 }
 
 // Save Product to Supabase (Add or Edit)
+const maxProductStock = 2_147_483_647;
+let isProductSaveRunning = false;
+
 async function saveProduct() {
+  if (isProductSaveRunning) return;
+
   const editingId = document.getElementById("editingProductId").value.trim();
   const barcode = (document.getElementById("productBarcode")?.value || "").trim();
   const name = document.getElementById("productName").value.trim();
@@ -1816,7 +1891,7 @@ async function saveProduct() {
   const costPrice = parseFloat(document.getElementById("productCostPrice").value);
   const price = parseFloat(document.getElementById("productPrice").value);
   const comparePrice = parseFloat(document.getElementById("productComparePrice").value);
-  const stockQuantity = parseInt(document.getElementById("productStock").value, 10);
+  const stockQuantity = document.getElementById("productStock").valueAsNumber;
   const inStock = document.getElementById("productInStock").checked;
   const isActive = document.getElementById("productIsActive").checked;
   const description = document.getElementById("productDescription").value.trim();
@@ -1830,29 +1905,19 @@ async function saveProduct() {
   const warranty = document.getElementById("productWarranty").value.trim();
   const origin = document.getElementById("productOrigin").value.trim();
 
-  if (!barcode || !name || isNaN(price) || isNaN(stockQuantity)) {
+  if (!barcode || !name || isNaN(price) || !Number.isInteger(stockQuantity)) {
     alert("⚠️ الرجاء إدخال رقم الباركود، اسم السلعة، سعر البيع، وكمية المخزون.");
+    return;
+  }
+
+  if (stockQuantity < 0 || stockQuantity > maxProductStock) {
+    alert("أدخل كمية مخزون صحيحة ضمن النطاق المسموح.");
     return;
   }
 
   const existingProd = productsList.find(p => p.id === editingId);
   const targetStoreId = supplierId || existingProd?.store_id || suppliers[0]?.id || null;
-  const conflict = productsList.find(p => {
-    if (p.id === editingId || p.store_id !== targetStoreId) return false;
-    const cf = p.custom_fields || {};
-    return (
-      p.barcode === barcode ||
-      cf.local_barcode === barcode ||
-      cf.international_barcode === barcode ||
-      cf.serial_number === barcode
-    );
-  });
-
-  if (conflict) {
-    alert(`⚠️ رقم الباركود (${barcode}) مسجل بالفعل لسلعة أخرى: "${conflict.name}"!\nيرجى استخدام باركود مختلف.`);
-    return;
-  }
-
+  isProductSaveRunning = true;
   const btnSave = document.getElementById("btnSaveProduct");
   if (btnSave) {
     btnSave.disabled = true;
@@ -1860,24 +1925,58 @@ async function saveProduct() {
   }
 
   try {
-    const existingCustomFields = existingProd?.custom_fields || {};
-    const warehouseFields = warehouseProductFields("product");
-    const section = await resolveProductSection("product", targetStoreId, { name, description, brand });
+    let matchingProduct;
+    if (!editingId && targetStoreId) {
+      const { data, error } = await supabaseClient.from("products")
+        .select("id, stock_quantity, image_url")
+        .eq("barcode", barcode)
+        .eq("store_id", targetStoreId)
+        .maybeSingle();
+      if (error) throw error;
+      matchingProduct = data;
+    }
 
-    const isLocal = barcode.startsWith("200");
-    const variantGroups = getVariantGroupsFromContainer("product");
-    const variants = getVariantsFromContainer("product", editingId || "");
-    const updatedCustomFields = {
-      ...existingCustomFields,
-      brand: brand || null,
-      size: size || null,
-      local_barcode: isLocal ? barcode : (existingCustomFields.local_barcode || null),
-      international_barcode: !isLocal ? barcode : (existingCustomFields.international_barcode || null),
-      serial_number: serialNumber || null,
-      color: color || null,
-      warranty: warranty || null,
-      country_of_origin: origin || null
-    };
+    if (matchingProduct) {
+      const currentStock = matchingProduct.stock_quantity ?? 0;
+      if (!confirm(`هذا الباركود مسجل بالفعل لنفس المتجر برصيد حالي (${currentStock}). هل تريد إضافة الكمية الجديدة إلى رصيده وتحديث البيانات؟`)) return;
+      if (currentStock + stockQuantity > maxProductStock) {
+        throw new Error("الرصيد بعد إضافة الكمية يتجاوز الحد الأقصى للمخزون.");
+      }
+    } else {
+      const conflict = productsList.find(p => {
+        if (p.id === editingId || p.store_id !== targetStoreId) return false;
+        if (p.barcode === barcode) return Boolean(editingId);
+        const cf = p.custom_fields || {};
+        return (
+          cf.local_barcode === barcode ||
+          cf.international_barcode === barcode ||
+          cf.serial_number === barcode
+        );
+      });
+
+      if (conflict) {
+        alert(`⚠️ رقم الباركود (${barcode}) مسجل بالفعل لسلعة أخرى: "${conflict.name}"!\nيرجى استخدام باركود مختلف.`);
+        return;
+      }
+    }
+
+    let sharedWarehouseCode;
+    if (!editingId && !matchingProduct) {
+      let query = supabaseClient.from("products").select("warehouse_code").eq("barcode", barcode);
+      if (targetStoreId) query = query.neq("store_id", targetStoreId);
+      const { data, error } = await query
+        .not("warehouse_code", "is", null)
+        .neq("warehouse_code", "")
+        .order("created_at")
+        .order("id")
+        .limit(1)
+        .maybeSingle();
+      if (error) throw error;
+      sharedWarehouseCode = data?.warehouse_code;
+    }
+
+    const warehouseFields = matchingProduct ? null : warehouseProductFields("product");
+    const section = matchingProduct ? null : await resolveProductSection("product", targetStoreId, { name, description, brand });
 
     // Ensure image is uploaded to cloud storage if it's currently a Base64 data URL
     let finalCloudImageUrl = imageUrl;
@@ -1905,78 +2004,95 @@ async function saveProduct() {
       }
     }
 
-    const uniqueImages = [finalCloudImageUrl, ...getAdditionalGalleryImages(productGalleryUrls, finalCloudImageUrl)].filter(Boolean);
-
-    const productPayload = {
-      ...warehouseFields,
-      barcode: barcode,
-      name: name,
-      category_id: categoryId || null,
-      store_id: targetStoreId,
-      section_id: section?.id ?? null,
-      cost_price: isNaN(costPrice) ? null : costPrice,
-      price: price,
-      compare_price: isNaN(comparePrice) ? null : comparePrice,
-      stock_quantity: stockQuantity,
-      in_stock: inStock,
-      is_active: isActive,
-      description: description || null,
-      image_url: finalCloudImageUrl || (uniqueImages.length > 0 ? uniqueImages[0] : null),
-      image_urls: uniqueImages.length > 0 ? uniqueImages : null,
-      custom_fields: updatedCustomFields,
-      variant_groups: variantGroups.length > 0 ? variantGroups : null,
-      variants: variantsWithPrimaryImage(variants, uniqueImages[0])
+    const galleryImages = getAdditionalGalleryImages(productGalleryUrls, finalCloudImageUrl);
+    const primaryImage = finalCloudImageUrl || (galleryImages.length ? matchingProduct?.image_url : null);
+    const uniqueImages = primaryImage ? [primaryImage, ...galleryImages.filter(url => url !== primaryImage)] : galleryImages;
+    const imageFields = {
+      image_url: uniqueImages[0] || null,
+      image_urls: uniqueImages.length ? uniqueImages : null
     };
 
     let res;
-    if (editingId) {
-      res = await supabaseClient
-        .from("products")
-        .update(productPayload)
-        .eq("id", editingId)
-        .select("warehouse_code")
-        .single();
-    } else {
-      const { data: existing, error: lookupError } = await supabaseClient
-        .from("products")
-        .select("id, name")
-        .eq("barcode", barcode)
-        .eq("store_id", targetStoreId)
-        .maybeSingle();
+    if (matchingProduct) {
+      const previousStock = matchingProduct.stock_quantity;
+      const newStock = (previousStock ?? 0) + stockQuantity;
+      const update = supabaseClient.from("products").update({
+        stock_quantity: newStock,
+        in_stock: newStock > 0,
+        price,
+        ...(uniqueImages.length ? imageFields : {})
+      }).eq("id", matchingProduct.id).eq("store_id", targetStoreId).eq("barcode", barcode);
 
-      if (lookupError) throw lookupError;
-      if (existing) {
-        if (!confirm(`السلعة مسجلة بالفعل بهذا الباركود ("${existing.name}")، هل تريد تحديث بياناتها؟`)) {
-          btnSave.disabled = false;
-          btnSave.innerHTML = `<i class="fa-solid fa-floppy-disk"></i> <span id="btnSaveProductText">حفظ وتسجيل المنتج بالمستودع</span>`;
-          return;
-        }
-        res = await supabaseClient
-          .from("products")
-          .update(productPayload)
-          .eq("id", existing.id)
-          .select("warehouse_code")
-          .single();
-      } else {
-        res = await supabaseClient
-          .from("products")
-          .insert(productPayload)
-          .select("warehouse_code")
-          .single();
-      }
+      // Keep stock changes made by sales or other admins after the confirmation.
+      const guardedUpdate = previousStock == null ? update.is("stock_quantity", null) : update.eq("stock_quantity", previousStock);
+      res = await guardedUpdate.select("warehouse_code").maybeSingle();
+      if (!res.error && !res.data) throw new Error("تغيّر رصيد السلعة أثناء الحفظ. أعد الحفظ للتأكد من الرصيد الحالي.");
+    } else {
+      const existingCustomFields = existingProd?.custom_fields || {};
+      const isLocal = barcode.startsWith("200");
+      const variantGroups = getVariantGroupsFromContainer("product");
+      const variants = getVariantsFromContainer("product", editingId || "");
+      const updatedCustomFields = {
+        ...existingCustomFields,
+        brand: brand || null,
+        size: size || null,
+        local_barcode: isLocal ? barcode : (existingCustomFields.local_barcode || null),
+        international_barcode: !isLocal ? barcode : (existingCustomFields.international_barcode || null),
+        serial_number: serialNumber || null,
+        color: color || null,
+        warranty: warranty || null,
+        country_of_origin: origin || null
+      };
+
+      const productPayload = {
+        ...warehouseFields,
+        barcode: barcode,
+        name: name,
+        category_id: categoryId || null,
+        store_id: targetStoreId,
+        section_id: section?.id ?? null,
+        cost_price: isNaN(costPrice) ? null : costPrice,
+        price: price,
+        compare_price: isNaN(comparePrice) ? null : comparePrice,
+        stock_quantity: stockQuantity,
+        in_stock: inStock,
+        is_active: isActive,
+        description: description || null,
+        ...imageFields,
+        custom_fields: updatedCustomFields,
+        variant_groups: variantGroups.length > 0 ? variantGroups : null,
+        variants: variantsWithPrimaryImage(variants, uniqueImages[0])
+      };
+
+      const products = supabaseClient.from("products");
+      const save = editingId
+        ? products.update(productPayload).eq("id", editingId)
+        : products.insert({
+            ...productPayload,
+            ...(sharedWarehouseCode ? { warehouse_code: sharedWarehouseCode } : {})
+          });
+      res = await save.select("warehouse_code").single();
     }
 
     if (res.error) throw res.error;
 
     const warehouseCode = res.data?.warehouse_code;
     setWarehouseCodeField("product", warehouseCode, true);
-    const message = editingId ? "✅ تم حفظ تعديلات السلعة بنجاح!" : "✅ تم حفظ السلعة وربطها بالمستودع والمورّد!";
+    const message = matchingProduct
+      ? "✅ تمت إضافة الكمية إلى رصيد السلعة وتحديث بياناتها."
+      : editingId ? "✅ تم حفظ تعديلات السلعة بنجاح!" : "✅ تم حفظ السلعة وربطها بالمستودع والمورّد!";
     alert(warehouseCode ? `${message}\nكود المخزن: ${warehouseCode}` : message);
     cancelEditMode();
     await loadInventory();
   } catch (err) {
-    alert("❌ حدث خطأ أثناء الحفظ: " + err.message);
+    const message = err?.message || String(err);
+    if (String(err?.code) === "23505" || /duplicate key/i.test(message)) {
+      alert("هذا الباركود مسجل بالفعل لنفس المتجر؛ يمكنك تعديله من جرد المخزون أو اختيار متجر آخر.");
+    } else {
+      alert("❌ حدث خطأ أثناء الحفظ: " + message);
+    }
   } finally {
+    isProductSaveRunning = false;
     if (btnSave) {
       btnSave.disabled = false;
       btnSave.innerHTML = '<i class="fa-solid fa-floppy-disk"></i> <span id="btnSaveProductText">حفظ وتسجيل المنتج بالمستودع</span>';
