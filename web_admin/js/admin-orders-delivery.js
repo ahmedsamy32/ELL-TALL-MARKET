@@ -43,7 +43,7 @@
   const decimal = (object, field) => Number(text(object, field));
   const labelsForOrders = "id, order_number, client_id, client_phone, store_id, status, total_amount, delivery_fee, delivery_address, captain_id, delivery_company_id, created_at, updated_at, store:stores!store_id(name), client:profiles!client_id(full_name, phone)";
   const invoiceOrderColumns = labelsForOrders + ", tax_amount, discount_amount, payment_method, delivery_notes, merchant:merchants!merchant_id(name, store_name)";
-  const invoiceItemColumns = "*, product:products!product_id(store:stores!store_id(name, merchant:merchants!merchant_id(name, store_name)))";
+  const invoiceItemColumns = "*, product:products!product_id(warehouse_code, store:stores!store_id(name, merchant:merchants!merchant_id(name, store_name)))";
   const invoiceMarketUrl = "https://eltal-market.com/market/";
   const invoiceActionLabel = '<i class="fa-solid fa-print" aria-hidden="true"></i> طباعة الفاتورة';
   const companyColumns = "id, company_name, company_name_en, admin_id, owner_name, owner_email, owner_phone, owner_image_path, governorate, city, address, latitude, longitude, commission_rate, is_active, updated_at";
@@ -587,7 +587,7 @@
   }
 
   function invoiceDetails(entries) {
-    return `<dl class="inv-detail-list">${entries.map(([label, value, type]) => {
+    return `<dl class="thermal-inv-detail-list">${entries.map(([label, value, type]) => {
       const content = html(value || "—");
       const detail = type === "phone" ? `<bdi dir="ltr">${content}</bdi>` : content;
       return `<div><dt>${label}</dt><dd>${detail}</dd></div>`;
@@ -621,74 +621,70 @@
   function invoiceMarkup(order, items, zone, qrSvg) {
     const storeName = order.store?.name || order.merchant?.store_name || order.merchant?.name;
     const notes = order.delivery_notes?.trim();
-    const itemRows = items.map((item, index) => {
+    const itemRows = items.map(item => {
       const store = item.product?.store;
       const merchant = store?.merchant?.name || store?.merchant?.store_name || store?.name || storeName;
+      const warehouseCode = item.product?.warehouse_code?.trim();
       const [productName, typeInName] = String(item.product_name ?? "").split(invoiceTypeSeparator, 2);
       const variant = invoiceVariantLabel(item.variant_name) || invoiceVariantLabel(item.selected_variant)
         || invoiceVariantLabel(item.options) || invoiceVariantLabel(item.selected_options)
         || typeInName?.split(invoiceOptionSeparator, 1)[0].trim();
-      return `<tbody class="inv-item-group">
-        <tr>
-          <th scope="row"><bdi>${format(index + 1)}.</bdi> ${html(productName.trim() || "—")}</th>
-          <td>${format(item.quantity)}</td>
-          <td>${money(item.product_price)}</td>
-          <td>${money(item.total_price)}</td>
-        </tr>
-        <tr class="inv-item-meta">
-          <td colspan="4"><strong>النوع:</strong> ${html(variant || "—")} <strong>التاجر:</strong> ${html(merchant || "—")}</td>
-        </tr>
-      </tbody>`;
+
+      return `<tr>
+        <th scope="row">
+          <strong>${html(productName.trim() || "—")}</strong>
+          ${merchant ? `<small>${html(merchant)}</small>` : ""}
+          ${warehouseCode ? `<small>كود المخزن <bdi dir="ltr">${html(warehouseCode)}</bdi></small>` : ""}
+        </th>
+        <td>${html(variant || "—")}</td>
+        <td>${format(item.quantity)}</td>
+        <td>${money(item.product_price)}</td>
+        <td>${money(item.total_price)}</td>
+      </tr>`;
     }).join("");
     const discount = Math.abs(numeric(order.discount_amount));
     const subtotal = Math.max(0, numeric(order.total_amount) - numeric(order.delivery_fee) - numeric(order.tax_amount) + discount);
 
-    return `<article class="admin-order-invoice" lang="ar" dir="rtl">
-      <header class="inv-header">
-        <div class="inv-brand">
-          <img src="logo.png" alt="" width="60" height="60">
-          <div>
-            <h1>سوق التل</h1>
-            <p lang="en" dir="ltr">Souq El Tal</p>
-            <p>منصة التسوق والتوصيل السريع</p>
-          </div>
-        </div>
-        <div class="inv-badge-box">
+    return `<article class="thermal-invoice" lang="ar" dir="rtl">
+      <header class="thermal-inv-header">
+        <img src="logo.png" alt="" width="48" height="48">
+        <h1>سوق التل</h1>
+        <p lang="en" dir="ltr">Souq El Tal</p>
+        <div class="thermal-inv-number">
           <h2>فاتورة رقم</h2>
           <bdi dir="ltr">#${html(orderNumber(order))}</bdi>
           <p>${html(when(order.created_at))}</p>
         </div>
       </header>
 
-      <div class="inv-meta-grid">
-        <section class="inv-info-card">
-          <h2>بيانات العميل والتوصيل</h2>
-          ${invoiceDetails([
-            ["اسم العميل", order.client?.full_name],
-            ["رقم الهاتف", order.client_phone || order.client?.phone, "phone"],
-            ["المنطقة / المحافظة", zone],
-            ["العنوان التفصيلي", order.delivery_address],
-            ...(notes ? [["ملاحظات العميل", notes]] : [])
-          ])}
-        </section>
-        <section class="inv-info-card">
-          <h2>تفاصيل الطلب</h2>
-          ${invoiceDetails([
-            ["المتجر", storeName],
-            ["طريقة الدفع", paymentMethod[order.payment_method] || order.payment_method]
-          ])}
-        </section>
-      </div>
+      <section class="thermal-inv-details">
+        <h2>بيانات العميل والتوصيل</h2>
+        ${invoiceDetails([
+          ["اسم العميل", order.client?.full_name],
+          ["رقم الهاتف", order.client_phone || order.client?.phone, "phone"],
+          ["المنطقة / المحافظة", zone],
+          ["العنوان التفصيلي", order.delivery_address],
+          ...(notes ? [["ملاحظات العميل", notes]] : [])
+        ])}
+      </section>
+      <section class="thermal-inv-details">
+        <h2>تفاصيل الطلب</h2>
+        ${invoiceDetails([
+          ["المتجر", storeName],
+          ["طريقة الدفع", paymentMethod[order.payment_method] || order.payment_method]
+        ])}
+      </section>
 
-      <table class="inv-items-table">
+      <table class="thermal-inv-table">
+        <colgroup><col><col><col><col><col></colgroup>
         <thead><tr>
-          <th scope="col">الصنف</th>
-          <th scope="col">الكمية</th><th scope="col">سعر الوحدة</th><th scope="col">الإجمالي</th>
+          <th scope="col">الصنف</th><th scope="col">النوع</th><th scope="col">الكمية</th>
+          <th scope="col">السعر</th><th scope="col">الإجمالي</th>
         </tr></thead>
-        ${itemRows || '<tbody><tr><td colspan="4">لا توجد أصناف مسجلة.</td></tr></tbody>'}
+        <tbody>${itemRows || '<tr><td colspan="5">لا توجد أصناف مسجلة.</td></tr>'}</tbody>
       </table>
 
-      <section class="inv-totals-card">
+      <section class="thermal-inv-totals">
         <h2>ملخص الحساب</h2>
         <table aria-label="ملخص الحساب">
           <tbody>
@@ -697,19 +693,16 @@
             <tr><th scope="row">الخصم</th><td><bdi dir="ltr">- ${discount ? money(discount) : "0 ج.م"}</bdi></td></tr>
             <tr><th scope="row">الضريبة</th><td>${money(order.tax_amount)}</td></tr>
           </tbody>
-          <tfoot><tr><th scope="row">الإجمالي النهائي المستحق</th><td>${money(order.total_amount)}</td></tr></tfoot>
+          <tfoot><tr><th scope="row">الإجمالي النهائي</th><td>${money(order.total_amount)}</td></tr></tfoot>
         </table>
       </section>
 
-      <section class="inv-qr-card">
-        <div class="inv-qr-symbol" aria-label="رمز QR لصفحة سوق التل">${qrSvg}</div>
-        <div>
-          <h2>تسوّق من سوق التل</h2>
-          <p>امسح الرمز لفتح صفحة المتجر</p>
-          <bdi dir="ltr">${html(invoiceMarketUrl)}</bdi>
-        </div>
+      <p class="thermal-inv-printed-at">تاريخ الطباعة <bdi>${html(when(new Date().toISOString()))}</bdi></p>
+      <section class="thermal-inv-qr">
+        <div class="thermal-inv-qr-symbol" role="img" aria-label="رمز QR لصفحة سوق التل">${qrSvg}</div>
+        <h2>رمز التحقق السريع</h2>
+        <p>شكراً لتسوقكم مع سوق التل</p>
       </section>
-      <p class="inv-printed-at">تاريخ الطباعة <bdi>${html(when(new Date().toISOString()))}</bdi></p>
     </article>`;
   }
 
@@ -718,6 +711,7 @@
     const request = Symbol();
     invoiceRequest = request;
     const printArea = $("adminDeliveryPrint");
+    const paperSize = $("orderInvoicePaperSize")?.value === "58mm" ? "58mm" : "80mm";
     try {
       const [[record], items] = await Promise.all([
         rows(supabase.from("orders").select(invoiceOrderColumns).eq("id", orderId).limit(1)),
@@ -730,9 +724,10 @@
       const qr = createAdminQrSvg(invoiceMarketUrl);
       if (!qr) throw new Error("تعذّر توليد رمز QR للفاتورة.");
       printArea.innerHTML = invoiceMarkup(record, items, zone, qr);
-      const logo = printArea.querySelector(".inv-brand img");
+      const logo = printArea.querySelector(".thermal-inv-header img");
       if (logo?.decode) await logo.decode().catch(() => {});
       if (invoiceRequest !== request) return;
+      printArea.dataset.paperSize = paperSize;
       document.body.classList.add("order-invoice-printing");
       window.print();
     } catch (error) {
@@ -740,6 +735,7 @@
     } finally {
       if (invoiceRequest === request) {
         document.body.classList.remove("order-invoice-printing");
+        delete printArea.dataset.paperSize;
         printArea.replaceChildren();
         invoiceRequest = null;
       }
@@ -1036,7 +1032,9 @@
     const dialog = $("adminDeliveryDialog");
     if (dialog.open) dialog.close();
     $("adminDeliveryDialogBody").replaceChildren();
-    $("adminDeliveryPrint").replaceChildren();
+    const printArea = $("adminDeliveryPrint");
+    delete printArea.dataset.paperSize;
+    printArea.replaceChildren();
     for (const view of Object.values(views)) {
       view.request?.abort();
       view.request = null;

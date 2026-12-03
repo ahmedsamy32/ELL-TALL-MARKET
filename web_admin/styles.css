@@ -659,8 +659,9 @@ body {
 }
 
 @page app-order-invoice {
+  /* The printer driver supplies the roll width and page length. */
   size: auto !important;
-  margin: 0 !important;
+  margin: 2mm 3mm !important;
 }
 
 @media print {
@@ -679,190 +680,189 @@ body {
   body.order-invoice-printing #adminDeliveryPrint {
     display: block !important;
     page: app-order-invoice;
-  }
-
-  .admin-order-invoice {
     box-sizing: border-box;
-    inline-size: 100%;
-    max-inline-size: 72mm;
+    inline-size: 72mm;
+    max-inline-size: 100%;
     margin-inline: auto;
-    padding: 2mm;
-    direction: rtl;
     background: #fff;
-    color: #000;
-    font: 9.5pt/1.45 "Cairo", Tahoma, Arial, sans-serif;
+    color: #000 !important;
+    font: 9pt/1.4 "Cairo", Tahoma, Arial, sans-serif;
     overflow-wrap: anywhere;
-    -webkit-print-color-adjust: exact;
-    print-color-adjust: exact;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
   }
 
-  .admin-order-invoice :is(h1, h2, p, dd) {
+  body.order-invoice-printing #adminDeliveryPrint[data-paper-size="58mm"] {
+    inline-size: 48mm;
+    font-size: 8pt;
+  }
+
+  .thermal-invoice {
+    display: flow-root;
+  }
+
+  .thermal-invoice :is(h1, h2, p, dd) {
     margin: 0;
   }
 
-  .admin-order-invoice h2 {
-    font-size: 10pt;
+  .thermal-invoice h2 {
+    font-size: 1.1em;
     font-weight: 800;
   }
 
-  .inv-header {
-    display: grid;
-    justify-items: center;
+  .thermal-inv-header {
     text-align: center;
-    gap: 1mm;
-    padding-block-end: 2mm;
-    border-block-end: 2px solid #000;
     break-inside: avoid;
   }
 
-  .inv-brand img {
+  .thermal-inv-header img {
     display: block;
-    inline-size: 15mm;
-    block-size: 15mm;
+    inline-size: 48px;
+    block-size: 48px;
     margin-inline: auto;
     object-fit: contain;
+    filter: grayscale(100%) contrast(130%);
   }
 
-  .inv-brand h1 {
-    font-size: 15pt;
-    line-height: 1.3;
+  .thermal-inv-header h1 {
+    font-size: 14pt;
+    line-height: 1.25;
     font-weight: 800;
   }
 
-  .inv-badge-box bdi {
+  .thermal-inv-number {
+    margin-block-start: 1mm;
+    padding: 1mm;
+    border: 1px solid #000;
+  }
+
+  .thermal-inv-number bdi {
     display: block;
-    font-size: 12pt;
+    font-size: 1.2em;
     font-weight: 800;
   }
 
-  .inv-meta-grid {
-    display: grid;
-    gap: 2mm;
-    margin-block: 2mm;
-  }
-
-  .inv-info-card,
-  .inv-qr-card,
-  .inv-totals-card {
-    min-inline-size: 0;
-    border: 1.5px solid #000;
+  .thermal-inv-details,
+  .thermal-inv-totals,
+  .thermal-inv-qr {
+    margin-block-start: 2mm;
     break-inside: avoid;
   }
 
-  .inv-info-card h2,
-  .inv-totals-card h2 {
-    padding: 0.6mm 1.5mm;
+  .thermal-inv-details,
+  .thermal-inv-totals {
+    border: 1px solid #000;
   }
 
-  #adminDeliveryPrint .inv-detail-list {
+  .thermal-inv-details h2,
+  .thermal-inv-totals h2 {
+    padding: 0.5mm 1mm;
+  }
+
+  #adminDeliveryPrint .thermal-inv-details .thermal-inv-detail-list {
     display: grid;
-    gap: 0.5mm;
+    gap: 0.4mm;
     margin: 0;
-    padding: 1mm 1.5mm;
+    padding: 0.75mm 1mm;
   }
 
-  .inv-detail-list > div {
+  .thermal-inv-detail-list > div {
     display: grid;
     grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
-    gap: 1.5mm;
+    gap: 1mm;
     align-items: baseline;
   }
 
-  .inv-detail-list dt {
+  .thermal-inv-detail-list dt {
     font-weight: 700;
   }
 
-  .inv-detail-list dd {
+  .thermal-inv-detail-list dd {
     white-space: pre-line;
   }
 
-  .inv-items-table,
-  .inv-totals-card table {
+  .thermal-inv-table,
+  .thermal-inv-totals table {
     width: 100%;
     border-collapse: collapse;
     font-size: inherit;
     font-variant-numeric: tabular-nums;
   }
 
-  .inv-items-table {
+  .thermal-inv-table {
     table-layout: fixed;
-    border: 1.5px solid #000;
+    margin-block-start: 2mm;
+    border: 1px solid #000;
+    font-size: 0.95em;
   }
 
-  .inv-items-table thead {
+  .thermal-inv-table thead {
     display: table-header-group;
   }
 
-  .inv-items-table :is(th, td),
-  .inv-totals-card :is(th, td) {
-    padding: 0.8mm;
-    border: 1px solid #333;
+  .thermal-inv-table :is(th, td),
+  .thermal-inv-totals :is(th, td) {
+    padding: 0.6mm 0.5mm;
+    border: 1px solid #000;
     text-align: start;
     vertical-align: top;
   }
 
-  .inv-items-table th:nth-child(1) { width: 39%; }
-  .inv-items-table th:nth-child(2) { width: 15%; }
-  .inv-items-table th:nth-child(3),
-  .inv-items-table th:nth-child(4) { width: 23%; }
+  .thermal-inv-table col:nth-child(1) { width: 34%; }
+  .thermal-inv-table col:nth-child(2) { width: 22%; }
+  .thermal-inv-table col:nth-child(3) { width: 11%; }
+  .thermal-inv-table col:nth-child(4) { width: 16%; }
+  .thermal-inv-table col:nth-child(5) { width: 17%; }
 
-  .inv-items-table tr > :nth-child(n+2) {
+  .thermal-inv-table tr > :nth-child(n+3) {
     text-align: center;
   }
 
-  .inv-item-group {
-    break-inside: avoid;
+  .thermal-inv-table th[scope="row"] small {
+    display: block;
+    font-size: 0.9em;
+    font-weight: 400;
   }
 
-  .inv-item-meta {
-    font-size: 8.5pt;
-  }
-
-  .inv-item-meta strong:not(:first-child) {
-    margin-inline-start: 2mm;
-  }
-
-  .inv-totals-card,
-  .inv-qr-card {
-    margin-block-start: 2mm;
-  }
-
-  .inv-totals-card td {
+  .thermal-inv-totals td {
     text-align: end;
   }
 
-  .inv-items-table thead th,
-  .inv-info-card h2,
-  .inv-totals-card h2,
-  .inv-totals-card tfoot :is(th, td) {
+  .thermal-inv-table thead th,
+  .thermal-inv-details h2,
+  .thermal-inv-totals h2,
+  .thermal-inv-totals tfoot :is(th, td) {
     background: #e5e7eb;
     color: #000;
     font-weight: 800;
+  }
+
+  .thermal-inv-totals tfoot :is(th, td) {
     border-block: 2px solid #000;
   }
 
-  .inv-qr-card {
-    display: grid;
-    grid-template-columns: min(25mm, 42%) minmax(0, 1fr);
-    align-items: center;
-    gap: 1mm;
-    padding: 1mm;
-  }
-
-  .inv-qr-symbol svg {
-    display: block;
-    inline-size: 100%;
-    block-size: auto;
-  }
-
-  .inv-qr-card bdi {
-    font-size: 8pt;
-  }
-
-  .admin-order-invoice .inv-printed-at {
+  .thermal-invoice .thermal-inv-printed-at {
     margin-block-start: 1.5mm;
     text-align: center;
-    font-size: 8pt;
+    font-size: 0.9em;
+  }
+
+  .thermal-inv-qr {
+    padding-block-end: 10mm;
+    text-align: center;
+  }
+
+  .thermal-inv-qr-symbol {
+    inline-size: 96px;
+    block-size: 96px;
+    margin-inline: auto;
+    background: #fff;
+  }
+
+  .thermal-inv-qr-symbol svg {
+    display: block;
+    inline-size: 100%;
+    block-size: 100%;
   }
 
   #adminDeliveryPrint dl {

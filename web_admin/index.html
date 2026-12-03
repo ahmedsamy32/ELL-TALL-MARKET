@@ -256,7 +256,13 @@
     <section id="adminOrdersTab" data-delivery-view="orders" class="tab-content admin-delivery-view" aria-labelledby="ordersHeading">
       <header class="dashboard-heading">
         <h1 id="ordersHeading">إدارة الطلبات</h1>
-        <div class="table-actions"><button type="button" class="btn btn-outline btn-sm" data-delivery-action="refresh">تحديث</button></div>
+        <div class="table-actions">
+          <button type="button" class="btn btn-outline btn-sm" data-delivery-action="refresh">تحديث</button>
+          <select id="orderInvoicePaperSize" class="form-control" style="width:auto;display:inline-block;" aria-label="مقاس ورق الفاتورة">
+            <option value="80mm" selected>ورق كاشير 80mm</option>
+            <option value="58mm">ورق كاشير 58mm</option>
+          </select>
+        </div>
       </header>
       <form class="form-grid delivery-filters" aria-label="خيارات التصفية">
         <label class="form-group">بحث<input name="search" type="search" placeholder="رقم الطلب، اسم العميل أو الهاتف"></label>
