@@ -904,9 +904,34 @@ function populateWarehouseProductFields(prefix, product) {
   }
   unitSelect.value = unit;
   document.getElementById(`${prefix}Sku`).value = product.sku || "";
+  setWarehouseCodeField(prefix, product.warehouse_code, true);
   document.getElementById(`${prefix}ExpiryDate`).value = product.expiry_date || "";
   document.getElementById(`${prefix}PackSize`).value = product.pack_size > 0 ? product.pack_size : 1;
   updateStockPieces(prefix);
+}
+
+function normalizeWarehouseCode(value) {
+  return normalizeArabicDigits(cleanBarcode(value)).toUpperCase();
+}
+
+function setWarehouseCodeField(prefix, code, fixed = false) {
+  const input = document.getElementById(`${prefix}WarehouseCode`);
+  if (!input || (input.dataset.fixedCode && !fixed)) return;
+  input.value = normalizeWarehouseCode(code);
+  if (fixed) input.dataset.fixedCode = input.value;
+}
+
+function previewSharedWarehouseCode(prefix) {
+  const barcode = cleanBarcode(document.getElementById(`${prefix}Barcode`)?.value);
+  const shared = barcode && productsList.find(product =>
+    product.warehouse_code && cleanBarcode(product.barcode) === barcode
+  );
+  setWarehouseCodeField(prefix, shared?.warehouse_code);
+}
+
+function warehouseCodeBadge(value) {
+  const code = normalizeWarehouseCode(value);
+  return code ? `<span class="meta-tag warehouse-code-badge">كود المخزن <bdi>${escapeHtml(code)}</bdi></span>` : "";
 }
 
 function warehouseProductFields(prefix) {
@@ -981,6 +1006,7 @@ function renderInventoryTable(items) {
               <div class="product-desc-text">${p.description || ''}</div>
               <div class="meta-tags-container">
                 ${p.sku ? `<span class="meta-tag badge-sku" title="كود الصنف بالمخزن">SKU <bdi>${escapeHtml(p.sku)}</bdi></span>` : ''}
+                ${warehouseCodeBadge(p.warehouse_code)}
                 ${renderExpiryBadge(p.expiry_date, today)}
                 ${brand ? `<span class="meta-tag badge-brand" title="البراند / الماركة"><i class="fa-solid fa-award"></i> ${brand}</span>` : ''}
                 ${size ? `<span class="meta-tag badge-size" title="المقاس / الحجم"><i class="fa-solid fa-ruler-combined"></i> ${size}</span>` : ''}
@@ -1007,8 +1033,8 @@ function renderInventoryTable(items) {
             <button type="button" class="btn btn-secondary btn-sm" onclick="quickUpdateStock('${p.id}', ${qty})" title="تعديل سريع لكمية المخزون">
               <i class="fa-solid fa-boxes-stacked"></i> المخزون
             </button>
-            <button type="button" class="btn btn-outline btn-sm" onclick="previewFbnLabel('${p.id}')" title="طباعة ملصق تتبع حراري FBN لهذه السلعة">
-              <i class="fa-solid fa-tags"></i> ملصق FBN
+            <button type="button" class="btn btn-outline btn-sm" onclick="previewFbnLabel('${p.id}')" title="معاينة ملصق كود المخزن وتحديد عدد النسخ">
+              <i class="fa-solid fa-qrcode"></i> طباعة QR
             </button>
             <button type="button" class="btn btn-danger btn-sm" onclick="deleteProduct('${p.id}')" title="حذف السلعة من المستودع">
               <i class="fa-solid fa-trash"></i>
@@ -1026,6 +1052,7 @@ function applyInventoryFilter() {
   if (!searchInput) return;
 
   const query = searchInput.value.trim().toLowerCase();
+  const warehouseQuery = normalizeWarehouseCode(query).toLowerCase();
   const catId = document.getElementById("filterCategory")?.value || "";
   const supId = document.getElementById("filterSupplier")?.value || "";
 
@@ -1043,6 +1070,7 @@ function applyInventoryFilter() {
       name.includes(query) ||
       (p.store_sections?.name || '').toLowerCase().includes(query) ||
       (p.sku || '').toLowerCase().includes(query) ||
+      normalizeWarehouseCode(p.warehouse_code).toLowerCase().includes(warehouseQuery) ||
       barcode.includes(query) ||
       localBarcode.includes(query) ||
       brand.includes(query) ||
@@ -1252,9 +1280,10 @@ async function saveModalEdit() {
     return;
   }
 
-  // Check if new barcode conflicts with another product
+  const existingProd = productsList.find(p => p.id === productId);
+  const targetStoreId = supplierId || existingProd?.store_id || suppliers[0]?.id || null;
   const conflict = productsList.find(p => {
-    if (p.id === productId) return false;
+    if (p.id === productId || p.store_id !== targetStoreId) return false;
     const cf = p.custom_fields || {};
     return (
       p.barcode === barcode ||
@@ -1275,12 +1304,6 @@ async function saveModalEdit() {
 
   try {
     const warehouseFields = warehouseProductFields("modalEdit");
-    let targetStoreId = supplierId || null;
-    if (!targetStoreId && suppliers.length > 0) {
-      targetStoreId = suppliers[0].id;
-    }
-
-    const existingProd = productsList.find(p => p.id === productId);
     const section = await resolveProductSection("modalEdit", targetStoreId, { name, description, brand });
     const existingCustomFields = (existingProd && existingProd.custom_fields && typeof existingProd.custom_fields === 'object')
       ? { ...existingProd.custom_fields }
@@ -1350,17 +1373,20 @@ async function saveModalEdit() {
       variants: variantsWithPrimaryImage(variants, uniqueImages[0])
     };
 
-    const { error } = await supabaseClient
+    const { data: saved, error } = await supabaseClient
       .from("products")
       .update(updatePayload)
-      .eq("id", productId);
+      .eq("id", productId)
+      .select("warehouse_code")
+      .single();
 
     if (error) throw error;
+    setWarehouseCodeField("modalEdit", saved.warehouse_code, true);
 
     // Update local cache
     const prod = productsList.find(p => p.id === productId);
     if (prod) {
-      Object.assign(prod, updatePayload);
+      Object.assign(prod, updatePayload, { warehouse_code: saved.warehouse_code });
       prod.store_sections = section ? { name: section.name } : null;
       if (categoryId) {
         const cat = categories.find(c => c.id === categoryId);
@@ -1374,7 +1400,8 @@ async function saveModalEdit() {
 
     renderInventoryTable(productsList);
     closeEditModal();
-    alert(`✅ تم تحديث بيانات السلعة والباركود والمواصفات بنجاح: "${name}"`);
+    const codeMessage = saved.warehouse_code ? `\nكود المخزن: ${saved.warehouse_code}` : "";
+    alert(`✅ تم تحديث بيانات السلعة بنجاح: "${name}"${codeMessage}`);
     await loadInventory();
     window.AdminCatalogFinance?.refreshProducts();
   } catch (err) {
@@ -1486,14 +1513,22 @@ function barcodesMatch(code1, code2) {
   return false;
 }
 
-async function findProductByBarcode(barcodeOrQuery) {
+async function findProductByBarcode(barcodeOrQuery, storeId = "") {
   const code = cleanBarcode(barcodeOrQuery);
   if (!code) return null;
 
   // 1. Check local cache (productsList) first
-  let product = productsList.find(p => {
+  const warehouseCode = normalizeWarehouseCode(code);
+  const hasWarehouseCode = /^\d{10}(?:LE|P)$/.test(warehouseCode);
+  const inStockWarehouseProduct = hasWarehouseCode && productsList.find(p =>
+    (!storeId || p.store_id === storeId) && p.is_active !== false && p.stock_quantity > 0 &&
+    normalizeWarehouseCode(p.warehouse_code) === warehouseCode
+  );
+  const product = inStockWarehouseProduct || productsList.find(p => {
+    if (storeId && p.store_id !== storeId) return false;
     const cf = p.custom_fields || {};
     return (
+      normalizeWarehouseCode(p.warehouse_code) === warehouseCode ||
       barcodesMatch(p.barcode, code) ||
       barcodesMatch(cf.local_barcode, code) ||
       barcodesMatch(cf.international_barcode, code) ||
@@ -1507,13 +1542,19 @@ async function findProductByBarcode(barcodeOrQuery) {
 
   // 2. Query Supabase directly
   try {
-    const noZeroCode = code.replace(/^0+/, "");
-    const { data } = await supabaseClient
-      .from("products")
-      .select("*, categories(name), stores(name)")
-      .or(`barcode.eq.${code},barcode.eq.${noZeroCode},custom_fields->>local_barcode.eq.${code},custom_fields->>international_barcode.eq.${code},custom_fields->>fbn_barcode.eq.${code}`)
-      .limit(1)
-      .maybeSingle();
+    const quote = value => '"' + value.replace(/["\\]/g, "\\$&") + '"';
+    const barcodeValue = quote(code);
+    const filters = ["barcode", "sku", "custom_fields->>local_barcode", "custom_fields->>international_barcode", "custom_fields->>fbn_barcode"]
+      .map(column => column + ".eq." + barcodeValue);
+    if (/^\d+$/.test(code)) {
+      const noZeroCode = code.replace(/^0+(?=\d)/, "");
+      if (noZeroCode !== code) filters.push("barcode.eq." + quote(noZeroCode));
+    }
+    if (hasWarehouseCode) filters.unshift("warehouse_code.eq." + warehouseCode);
+    let query = supabaseClient.from("products").select("*, categories(name), stores(name)").or(filters.join(","));
+    if (storeId) query = query.eq("store_id", storeId);
+    const { data } = await query.order("stock_quantity", { ascending: false, nullsFirst: false })
+      .order("id").limit(1).maybeSingle();
 
     if (data) return data;
   } catch (e) {
@@ -1690,6 +1731,7 @@ function initFormListeners() {
     const refreshSkus = () => refreshVariantSkus(prefix);
     document.getElementById(`${prefix}Sku`).addEventListener("input", refreshSkus);
     const barcodeInput = document.getElementById(`${prefix}Barcode`);
+    barcodeInput.addEventListener("change", () => previewSharedWarehouseCode(prefix));
     const isModal = prefix === "modalEdit";
     barcodeInput.addEventListener(isModal ? "input" : "change", refreshSkus);
     const lookupBarcode = () => lookupBarcodeOnline(barcodeInput.id, isModal);
@@ -1793,9 +1835,10 @@ async function saveProduct() {
     return;
   }
 
-  // Validate barcode conflict with other products
+  const existingProd = productsList.find(p => p.id === editingId);
+  const targetStoreId = supplierId || existingProd?.store_id || suppliers[0]?.id || null;
   const conflict = productsList.find(p => {
-    if (p.id === editingId) return false;
+    if (p.id === editingId || p.store_id !== targetStoreId) return false;
     const cf = p.custom_fields || {};
     return (
       p.barcode === barcode ||
@@ -1817,20 +1860,9 @@ async function saveProduct() {
   }
 
   try {
-    let targetStoreId = supplierId || null;
-    if (!targetStoreId && suppliers.length > 0) {
-      targetStoreId = suppliers[0].id;
-    }
-
-    let existingCustomFields = {};
+    const existingCustomFields = existingProd?.custom_fields || {};
     const warehouseFields = warehouseProductFields("product");
     const section = await resolveProductSection("product", targetStoreId, { name, description, brand });
-    if (editingId) {
-      const existingProd = productsList.find(p => p.id === editingId);
-      if (existingProd && existingProd.custom_fields && typeof existingProd.custom_fields === 'object') {
-        existingCustomFields = { ...existingProd.custom_fields };
-      }
-    }
 
     const isLocal = barcode.startsWith("200");
     const variantGroups = getVariantGroupsFromContainer("product");
@@ -1901,14 +1933,18 @@ async function saveProduct() {
       res = await supabaseClient
         .from("products")
         .update(productPayload)
-        .eq("id", editingId);
+        .eq("id", editingId)
+        .select("warehouse_code")
+        .single();
     } else {
-      const { data: existing } = await supabaseClient
+      const { data: existing, error: lookupError } = await supabaseClient
         .from("products")
         .select("id, name")
         .eq("barcode", barcode)
+        .eq("store_id", targetStoreId)
         .maybeSingle();
 
+      if (lookupError) throw lookupError;
       if (existing) {
         if (!confirm(`السلعة مسجلة بالفعل بهذا الباركود ("${existing.name}")، هل تريد تحديث بياناتها؟`)) {
           btnSave.disabled = false;
@@ -1918,17 +1954,24 @@ async function saveProduct() {
         res = await supabaseClient
           .from("products")
           .update(productPayload)
-          .eq("id", existing.id);
+          .eq("id", existing.id)
+          .select("warehouse_code")
+          .single();
       } else {
         res = await supabaseClient
           .from("products")
-          .insert(productPayload);
+          .insert(productPayload)
+          .select("warehouse_code")
+          .single();
       }
     }
 
     if (res.error) throw res.error;
 
-    alert(editingId ? "✅ تم حفظ تعديلات السلعة والباركود بنجاح!" : "✅ تم حفظ السلعة بنجاح وربطها بالمستودع والمورّد!");
+    const warehouseCode = res.data?.warehouse_code;
+    setWarehouseCodeField("product", warehouseCode, true);
+    const message = editingId ? "✅ تم حفظ تعديلات السلعة بنجاح!" : "✅ تم حفظ السلعة وربطها بالمستودع والمورّد!";
+    alert(warehouseCode ? `${message}\nكود المخزن: ${warehouseCode}` : message);
     cancelEditMode();
     await loadInventory();
   } catch (err) {
@@ -2896,8 +2939,11 @@ async function lookupBarcodeOnline(inputElementId = "productBarcode", isModal = 
   const productIdInput = document.getElementById(isModal ? "modalEditProductId" : "editingProductId");
   const productId = productIdInput?.value;
   const userId = currentUser?.id;
+  const supplierInput = document.getElementById(`${prefix}Supplier`);
+  const supplierId = supplierInput?.value || "";
   const isCurrentLookup = () => isLatestLookup() && cleanBarcode(inputEl.value) === barcode &&
-    currentUser?.id === userId && productIdInput?.value === productId;
+    currentUser?.id === userId && productIdInput?.value === productId &&
+    (supplierInput?.value || "") === supplierId;
   const categorySelect = document.getElementById(`${prefix}Category`);
   const initialCategory = categorySelect?.value;
 
@@ -2926,11 +2972,12 @@ async function lookupBarcodeOnline(inputElementId = "productBarcode", isModal = 
   isBarcodeLookupRunning = true;
   try {
     inputEl.value = barcode;
+    previewSharedWarehouseCode(prefix);
     refreshVariantSkus(prefix);
     showStatus(`جاري فحص الباركود (${barcode})...`, "loading");
 
     // 1. أولاً: فحص قاعدة بيانات المستودع (الكاش المحلي + Supabase)
-    const localProd = await findProductByBarcode(barcode);
+    const localProd = await findProductByBarcode(barcode, supplierId);
     if (!isCurrentLookup()) {
       hideStatus();
       return;
@@ -2941,6 +2988,16 @@ async function lookupBarcodeOnline(inputElementId = "productBarcode", isModal = 
       showStatus(`✅ تم العثور على السلعة المسجلة بالمستودع: "<strong>${localProd.name}</strong>" بنجاح وتم تعبئة بياناتها!`, "success");
       setTimeout(hideStatus, 6000);
       return;
+    }
+
+    if (supplierId) {
+      const { data: shared } = await supabaseClient.from("products").select("warehouse_code")
+        .eq("barcode", barcode).not("warehouse_code", "is", null).order("id").limit(1).maybeSingle();
+      if (!isCurrentLookup()) {
+        hideStatus();
+        return;
+      }
+      if (shared?.warehouse_code) setWarehouseCodeField(prefix, shared.warehouse_code);
     }
 
     // 2. ثانياً: إذا لم تكن مسجلة في المستودع
@@ -3122,7 +3179,7 @@ function generateFbnBarcode(product, store) {
 
   // 1. Merchant / Store Component
   let storeCode = "M001";
-  const storeObj = store || product.stores || storesList.find(s => s.id === product.store_id);
+  const storeObj = store || product.stores || suppliers.find(s => s.id === product.store_id);
   if (storeObj && storeObj.name) {
     const cleanStore = storeObj.name.replace(/[^a-zA-Z0-9]/g, "").toUpperCase();
     storeCode = "M" + (cleanStore.substring(0, 4) || (storeObj.id ? storeObj.id.replace(/-/g, "").substring(0, 3).toUpperCase() : "001"));
@@ -3169,7 +3226,7 @@ async function loadFbnItems() {
   const supFilter = document.getElementById("filterFbnSupplier");
   if (supFilter && supFilter.options.length <= 1) {
     supFilter.innerHTML = '<option value="">جميع الموردين والتجار</option>' +
-      storesList.map(s => `<option value="${s.id}">${s.name}</option>`).join("");
+      suppliers.map(s => `<option value="${s.id}">${s.name}</option>`).join("");
   }
 
   // Populate FBN Category filter dropdown
@@ -3182,7 +3239,7 @@ async function loadFbnItems() {
   // Clone items and attach FBN state
   fbnItemsList = productsList.map(p => {
     const existing = fbnItemsList.find(item => item.id === p.id);
-    const storeObj = p.stores || storesList.find(s => s.id === p.store_id);
+    const storeObj = p.stores || suppliers.find(s => s.id === p.store_id);
     const fbnCode = generateFbnBarcode(p, storeObj);
 
     return {
@@ -3201,6 +3258,7 @@ async function loadFbnItems() {
  */
 function applyFbnFilter() {
   const query = (document.getElementById("searchFbnItems")?.value || "").trim().toLowerCase();
+  const warehouseQuery = normalizeWarehouseCode(query).toLowerCase();
   const supId = document.getElementById("filterFbnSupplier")?.value || "";
   const catId = document.getElementById("filterFbnCategory")?.value || "";
 
@@ -3209,9 +3267,11 @@ function applyFbnFilter() {
     const name = (p.name || "").toLowerCase();
     const barcode = (p.barcode || cf.local_barcode || cf.international_barcode || "").toLowerCase();
     const fbnCode = (p.fbn_barcode || "").toLowerCase();
+    const warehouse = normalizeWarehouseCode(p.warehouse_code).toLowerCase();
     const brand = (cf.brand || p.brand || "").toLowerCase();
 
-    const matchesQuery = !query || name.includes(query) || barcode.includes(query) || fbnCode.includes(query) || brand.includes(query);
+    const matchesQuery = !query || name.includes(query) || barcode.includes(query) || fbnCode.includes(query) ||
+      warehouse.includes(warehouseQuery) || brand.includes(query);
     const matchesSup = !supId || p.store_id === supId;
     const matchesCat = !catId || p.category_id === catId;
 
@@ -3236,7 +3296,7 @@ function renderFbnTable(items) {
 
   tbody.innerHTML = items.map(p => {
     const cf = p.custom_fields || {};
-    const storeName = p.stores?.name || (storesList.find(s => s.id === p.store_id)?.name) || 'مستودع سوق التل';
+    const storeName = p.stores?.name || (suppliers.find(s => s.id === p.store_id)?.name) || 'مستودع سوق التل';
     const variations = [];
     if (cf.color) variations.push(`اللون: ${cf.color}`);
     if (cf.size || cf.volume || cf.weight || p.size) variations.push(`المقاس/الحجم: ${cf.size || cf.volume || cf.weight || p.size}`);
@@ -3263,10 +3323,7 @@ function renderFbnTable(items) {
         <td><strong>${storeName}</strong></td>
         <td>${varText}</td>
         <td>
-          <span class="fbn-barcode-tag" title="باركود التتبع بنظام Code 128 (FBN)">
-            <i class="fa-solid fa-barcode"></i>
-            <code>${p.fbn_barcode}</code>
-          </span>
+          ${warehouseCodeBadge(p.warehouse_code) || '<span class="text-muted">—</span>'}
         </td>
         <td><small class="text-muted">${origBarcode}</small></td>
         <td><span class="badge ${badgeClass}">${stockQty} قطعة</span></td>
@@ -3402,228 +3459,150 @@ function updateFbnSummary() {
  * Change Label Sticker Size
  */
 function changeFbnLabelSize(sizeValue) {
-  currentFbnLabelSize = sizeValue || "50x25";
-  
-  // Set dimensions for @page rule dynamically
-  let width = 50;
-  let height = 25;
-  if (currentFbnLabelSize === "50x30") { width = 50; height = 30; }
-  else if (currentFbnLabelSize === "40x25") { width = 40; height = 25; }
-  else if (currentFbnLabelSize === "60x40") { width = 60; height = 40; }
-
-  let styleTag = document.getElementById("dynamicThermalPageStyle");
-  if (!styleTag) {
-    styleTag = document.createElement("style");
-    styleTag.id = "dynamicThermalPageStyle";
-    document.head.appendChild(styleTag);
-  }
-  styleTag.innerHTML = `@page { size: ${width}mm ${height}mm !important; margin: 0mm !important; }`;
-
-  // If preview modal is open, re-render preview
-  if (activePreviewProductId) {
-    previewFbnLabel(activePreviewProductId);
-  }
+  currentFbnLabelSize = ["40x25", "50x25", "50x30", "60x40"].includes(sizeValue) ? sizeValue : "50x25";
+  if (activePreviewProductId) previewFbnLabel(activePreviewProductId);
 }
 
-/**
- * Create Single Thermal Sticker DOM Element
- */
-function createStickerElement(product, copyNum = 1, sizeClass = "size-50x25") {
-  const cf = product.custom_fields || {};
-  const storeName = product.stores?.name || (storesList.find(s => s.id === product.store_id)?.name) || 'مستودع سوق التل';
-  const fbnCode = product.fbn_barcode || generateFbnBarcode(product);
-  const todayStr = new Date().toISOString().split('T')[0];
+function createAdminQrSvg(value) {
+  if (typeof window.qrcode !== "function") throw new Error("تعذّر تحميل مكتبة QR.");
+  const qr = window.qrcode(0, "M");
+  qr.addData(String(value));
+  qr.make();
+  return qr.createSvgTag({ cellSize: 4, margin: 16, scalable: true });
+}
 
-  const variations = [];
-  if (cf.color) variations.push(cf.color);
-  if (cf.size || cf.volume || cf.weight || product.size) variations.push(cf.size || cf.volume || cf.weight || product.size);
-  const varText = variations.length > 0 ? variations.join(' | ') : 'جديد (New)';
-
+function createStickerElement(product, sizeClass = "size-50x25") {
+  const code = normalizeWarehouseCode(product.warehouse_code);
+  if (!/^\d{10}(?:LE|P)$/.test(code)) {
+    throw new Error("كود المخزن غير متاح للصنف " + (product.name || ""));
+  }
   const container = document.createElement("div");
-  container.className = `thermal-label-sticker ${sizeClass}`;
-
-  const uniqueSvgId = `fbn_svg_${product.id.replace(/-/g, '_')}_${copyNum}_${Math.random().toString(36).substr(2, 6)}`;
-
-  container.innerHTML = `
-    <div class="label-header">
-      <span class="label-merchant" title="${storeName}">${storeName}</span>
-      <span class="label-date">${todayStr}</span>
-    </div>
-    <div class="label-product-title" title="${product.name || ''}">${product.name || 'بدون اسم'}</div>
-    <div class="label-barcode-box">
-      <svg class="label-barcode-svg" id="${uniqueSvgId}"></svg>
-    </div>
-    <div class="label-footer">
-      <span class="label-variation">${varText}</span>
-      <span class="label-fbn-brand">SOUQ EL TAL FBN</span>
-      ${product.price ? `<span class="label-price">${product.price} ج.م</span>` : ''}
-    </div>
-  `;
-
-  return { container, svgId: uniqueSvgId, barcode: fbnCode };
+  container.className = "thermal-label-sticker warehouse-qr-label " + sizeClass;
+  const symbol = document.createElement("div");
+  symbol.className = "warehouse-qr-symbol";
+  symbol.innerHTML = createAdminQrSvg(code);
+  const title = document.createElement("div");
+  title.className = "warehouse-qr-title";
+  title.textContent = product.name || "بدون اسم";
+  const codeText = document.createElement("bdi");
+  codeText.className = "warehouse-qr-code";
+  codeText.textContent = code;
+  const price = document.createElement("div");
+  price.className = "warehouse-qr-price";
+  price.textContent = formatPosMoney(product.price);
+  container.append(symbol, title, codeText, price);
+  return container;
 }
 
-/**
- * Render JsBarcode on SVG element
- */
-function renderBarcodeSvg(svgId, barcodeValue, sizeClass) {
-  const svgEl = document.getElementById(svgId);
-  if (!svgEl) return;
-
-  if (typeof JsBarcode === "undefined") {
-    console.error("JsBarcode library not loaded!");
-    return;
-  }
-
-  let barWidth = 1.25;
-  let barHeight = 28;
-  let fontSize = 9.5;
-
-  if (sizeClass === "size-40x25") {
-    barWidth = 1.0;
-    barHeight = 22;
-    fontSize = 8;
-  } else if (sizeClass === "size-50x30") {
-    barWidth = 1.3;
-    barHeight = 36;
-    fontSize = 10;
-  } else if (sizeClass === "size-60x40") {
-    barWidth = 1.6;
-    barHeight = 48;
-    fontSize = 11;
-  }
-
-  try {
-    JsBarcode(svgEl, barcodeValue, {
-      format: "CODE128",
-      width: barWidth,
-      height: barHeight,
-      displayValue: true,
-      font: "monospace",
-      fontSize: fontSize,
-      textMargin: 1,
-      margin: 0,
-      lineColor: "#000000"
-    });
-  } catch (e) {
-    console.warn("JsBarcode render fallback for:", barcodeValue, e);
-  }
+function fbnProductById(productId) {
+  return productsList.find(product => product.id === productId) ||
+    fbnItemsList.find(product => product.id === productId);
 }
 
-/**
- * Open Live Preview Modal for a Product
- */
+function fbnCopyCount(value) {
+  return Math.min(999, Math.max(1, parseInt(value, 10) || 1));
+}
+
+function getFbnItemCopies(productId) {
+  return fbnCopyCount(document.getElementById("fbnQty_" + productId)?.value ??
+    fbnItemsList.find(product => product.id === productId)?.fbn_copies);
+}
+
 function previewFbnLabel(productId) {
-  const product = fbnItemsList.find(p => p.id === productId) || productsList.find(p => p.id === productId);
+  const product = fbnProductById(productId);
   if (!product) {
-    alert("السلعة غير موجودة!");
+    alert("السلعة غير موجودة.");
     return;
   }
 
-  activePreviewProductId = productId;
   const modalContainer = document.getElementById("fbnModalPreviewContainer");
-  const modalInfo = document.getElementById("fbnModalPreviewInfo");
   if (!modalContainer) return;
-
-  modalContainer.innerHTML = "";
-
-  const sizeClass = `size-${currentFbnLabelSize}`;
-  const { container, svgId, barcode } = createStickerElement(product, 1, sizeClass);
-  modalContainer.appendChild(container);
-
-  renderBarcodeSvg(svgId, barcode, sizeClass);
-
-  if (modalInfo) {
-    modalInfo.innerHTML = `
-      <div><strong>السلعة:</strong> ${product.name}</div>
-      <div><strong>كود تتبع FBN:</strong> <code>${barcode}</code> | <strong>المقاس الحراري:</strong> ${currentFbnLabelSize} مم</div>
-    `;
+  let sticker;
+  try {
+    sticker = createStickerElement(product, "size-" + currentFbnLabelSize);
+  } catch (error) {
+    alert(error.message);
+    return;
   }
-
-  const modal = document.getElementById("fbnPreviewModal");
-  if (modal) modal.classList.add("active");
+  const copies = document.getElementById("fbnPreviewCopies");
+  if (copies && activePreviewProductId !== productId) copies.value = getFbnItemCopies(productId);
+  activePreviewProductId = productId;
+  modalContainer.replaceChildren(sticker);
+  const modalInfo = document.getElementById("fbnModalPreviewInfo");
+  if (modalInfo) modalInfo.textContent = "مقاس الملصق " + currentFbnLabelSize + " مم";
+  document.getElementById("fbnPreviewModal")?.classList.add("active");
 }
 
 function closeFbnPreviewModal() {
-  const modal = document.getElementById("fbnPreviewModal");
-  if (modal) modal.classList.remove("active");
+  document.getElementById("fbnPreviewModal")?.classList.remove("active");
   activePreviewProductId = null;
 }
 
 function printSingleFbnFromModal() {
   if (!activePreviewProductId) return;
-  const pId = activePreviewProductId;
-  closeFbnPreviewModal();
-  printSingleFbn(pId);
-}
-
-/**
- * Print Single Item (N copies)
- */
-function printSingleFbn(productId) {
-  const product = fbnItemsList.find(p => p.id === productId) || productsList.find(p => p.id === productId);
+  const copiesInput = document.getElementById("fbnPreviewCopies");
+  if (copiesInput && !copiesInput.reportValidity()) return;
+  const product = fbnProductById(activePreviewProductId);
   if (!product) return;
-
-  const copiesInput = document.getElementById(`fbnQty_${productId}`);
-  const copies = copiesInput ? parseInt(copiesInput.value, 10) || 1 : (product.fbn_copies || 1);
-
+  const copies = fbnCopyCount(copiesInput?.value);
+  closeFbnPreviewModal();
   executeThermalPrint([{ product, copies }]);
 }
 
-/**
- * Print Selected Items in Bulk
- */
+function printSingleFbn(productId) {
+  const product = fbnProductById(productId);
+  if (product) executeThermalPrint([{ product, copies: getFbnItemCopies(productId) }]);
+}
+
 function printSelectedFbnLabels() {
-  const selected = fbnItemsList.filter(p => p.fbn_selected);
-  if (selected.length === 0) {
-    alert("⚠️ الرجاء تحديد سلعة واحدة على الأقل لطباعة ملصقاتها.");
+  const selected = fbnItemsList.filter(product => product.fbn_selected);
+  if (!selected.length) {
+    alert("حدّد سلعة واحدة على الأقل لطباعة ملصقاتها.");
     return;
   }
 
-  const printQueue = selected.map(product => {
-    const copiesInput = document.getElementById(`fbnQty_${product.id}`);
-    const copies = copiesInput ? parseInt(copiesInput.value, 10) || 1 : (product.fbn_copies || 1);
-    return { product, copies };
-  });
-
-  const totalCopies = printQueue.reduce((sum, item) => sum + item.copies, 0);
-  if (confirm(`هل أنت مستعد لطباعة ${totalCopies} ملصق حراري لـ ${selected.length} صنف محدد؟`)) {
-    executeThermalPrint(printQueue);
+  const queue = selected.map(item => ({ product: fbnProductById(item.id), copies: getFbnItemCopies(item.id) }));
+  const total = queue.reduce((sum, item) => sum + item.copies, 0);
+  if (confirm("هل تريد طباعة " + total + " ملصقًا لـ " + selected.length + " صنف؟")) {
+    executeThermalPrint(queue);
   }
 }
 
-/**
- * Execute Thermal Print: Builds DOM, Renders Barcodes, and Calls window.print()
- */
 function executeThermalPrint(queue) {
   const printArea = document.getElementById("thermalPrintArea");
-  if (!printArea) return;
+  if (!printArea || !queue.length || document.getElementById("dynamicThermalPageStyle")) return;
 
-  document.body.classList.remove("pos-printing");
-  printArea.innerHTML = "";
-  changeFbnLabelSize(currentFbnLabelSize);
-
-  const pendingSvgRenders = [];
-  const sizeClass = `size-${currentFbnLabelSize}`;
-
-  queue.forEach(item => {
-    const { product, copies } = item;
-    for (let i = 1; i <= copies; i++) {
-      const { container, svgId, barcode } = createStickerElement(product, i, sizeClass);
-      printArea.appendChild(container);
-      pendingSvgRenders.push({ svgId, barcode, sizeClass });
+  const [width, height] = currentFbnLabelSize.split("x").map(Number);
+  const sizeClass = "size-" + currentFbnLabelSize;
+  const sheet = document.createDocumentFragment();
+  try {
+    for (const { product, copies } of queue) {
+      const sticker = createStickerElement(product, sizeClass);
+      for (let copy = 0; copy < fbnCopyCount(copies); copy++) sheet.append(sticker.cloneNode(true));
     }
-  });
+  } catch (error) {
+    alert(error.message);
+    return;
+  }
 
-  // Render barcodes on each SVG
-  pendingSvgRenders.forEach(({ svgId, barcode, sizeClass }) => {
-    renderBarcodeSvg(svgId, barcode, sizeClass);
-  });
-
-  // Small delay to ensure browser layout & SVG painting is complete before print dialog
-  setTimeout(() => {
+  const page = document.createElement("style");
+  page.id = "dynamicThermalPageStyle";
+  page.textContent = "@page { size:" + width + "mm " + height + "mm; margin:0; }";
+  document.head.append(page);
+  document.body.classList.remove("pos-printing");
+  printArea.replaceChildren(sheet);
+  const cleanup = () => {
+    page.remove();
+    printArea.replaceChildren();
+  };
+  window.addEventListener("afterprint", cleanup, { once: true });
+  try {
     window.print();
-  }, 250);
+  } catch (error) {
+    window.removeEventListener("afterprint", cleanup);
+    cleanup();
+    alert("تعذّرت طباعة الملصقات.");
+  }
 }
 
 
@@ -5429,7 +5408,7 @@ async function saveBulkProducts() {
     for (let i = 0; i < readyRows.length; i += batchSize) {
       const batch = readyRows.slice(i, i + batchSize);
       const { data: existingRows, error: lookupError } = await supabaseClient.from('products')
-        .select('id, store_id, barcode').in('barcode', batch.map(row => row.barcode));
+        .select('id, store_id, barcode').eq('store_id', selectedSupplierId).in('barcode', batch.map(row => row.barcode));
       if (lookupError) throw lookupError;
 
       const existingByBarcode = new Map(existingRows.map(product => [product.barcode, product]));

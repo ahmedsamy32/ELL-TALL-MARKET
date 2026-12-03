@@ -241,6 +241,27 @@ body {
   color: #8edaff;
 }
 
+.pending-orders-badge {
+  display: inline-flex;
+  flex: none;
+  justify-content: center;
+  min-inline-size: 1.5rem;
+  margin-inline-start: auto;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: #b91c1c;
+  color: #fff;
+  font-size: 0.75rem;
+  font-weight: 800;
+  line-height: 1.5;
+  font-variant-numeric: tabular-nums;
+}
+
+.pending-orders-badge[hidden],
+.admin-order-toast[hidden] {
+  display: none;
+}
+
 .sidebar-account {
   border-top: 1px solid #244966;
   justify-content: space-between;
@@ -604,20 +625,127 @@ body {
   display: none;
 }
 
+.admin-order-toast {
+  position: fixed;
+  z-index: 1050;
+  inset-block-end: max(16px, env(safe-area-inset-bottom));
+  inset-inline-end: 16px;
+  display: grid;
+  gap: 10px;
+  inline-size: min(25rem, calc(100% - 32px));
+  padding: 14px 16px;
+  border: 1px solid var(--border);
+  border-inline-start: 4px solid var(--primary);
+  border-radius: 10px;
+  background: #fff;
+  color: var(--text);
+  box-shadow: 0 8px 24px rgba(14, 44, 68, 0.18);
+}
+
+.admin-order-toast-message {
+  font-weight: 700;
+  overflow-wrap: anywhere;
+}
+
+.admin-order-toast-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
 @page captain-report {
   size: A4 landscape;
   margin: 12mm;
 }
 
+@page app-order-invoice {
+  size: auto !important;
+  margin: 5mm !important;
+}
+
 @media print {
   body.captain-report-printing #thermalPrintArea,
-  body.captain-report-printing #posPrintArea {
+  body.captain-report-printing #posPrintArea,
+  body.order-invoice-printing #thermalPrintArea,
+  body.order-invoice-printing #posPrintArea {
     display: none !important;
   }
 
   body.captain-report-printing #adminDeliveryPrint {
     display: block !important;
     page: captain-report;
+  }
+
+  body.order-invoice-printing #adminDeliveryPrint {
+    display: block !important;
+    page: app-order-invoice;
+  }
+
+  .admin-order-invoice {
+    inline-size: 100%;
+    max-inline-size: 190mm;
+    margin-inline: auto;
+    direction: rtl;
+    color: #000;
+    font-size: 9pt;
+    line-height: 1.5;
+    overflow-wrap: anywhere;
+  }
+
+  .admin-invoice-header {
+    padding-block-end: 2mm;
+    margin-block-end: 2mm;
+    border-block-end: 1px solid #000;
+  }
+
+  .admin-invoice-header h1 {
+    font-size: 14pt;
+  }
+
+  #adminDeliveryPrint :is(.admin-invoice-facts, .admin-invoice-totals) {
+    display: grid;
+    gap: 1mm;
+    margin-block: 2mm;
+  }
+
+  .admin-invoice-totals {
+    padding-block-start: 2mm;
+    border-block-start: 1px solid #000;
+    break-inside: avoid;
+  }
+
+  .admin-invoice-items {
+    width: 100%;
+    border-collapse: collapse;
+    table-layout: fixed;
+    font-size: 8pt;
+  }
+
+  .admin-invoice-items :is(th, td) {
+    padding: 1mm;
+    border-block-end: 1px solid #aaa;
+    background: #fff;
+    color: #000;
+    text-align: start;
+    vertical-align: top;
+  }
+
+  .admin-invoice-items :is(th, td):first-child {
+    width: 42%;
+  }
+
+  .admin-invoice-qr {
+    display: grid;
+    justify-items: center;
+    margin-block-start: 3mm;
+    break-inside: avoid;
+  }
+
+  .admin-invoice-qr :is(svg, img, canvas) {
+    display: block;
+    inline-size: 25mm;
+    max-inline-size: 100%;
+    block-size: auto;
   }
 
   #adminDeliveryPrint dl {
@@ -832,6 +960,27 @@ input:focus, select:focus, textarea:focus {
 .sku-field .btn {
   flex-shrink: 0;
   white-space: nowrap;
+}
+
+.warehouse-code-input,
+.warehouse-code-badge {
+  font-family: monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+.warehouse-code-input {
+  background: var(--light);
+  color: var(--text-muted);
+}
+
+.warehouse-code-badge {
+  display: inline-block;
+  padding: 2px 6px;
+  border-radius: 6px;
+  background: var(--primary-light);
+  color: var(--primary-dark);
+  font-size: 0.75rem;
+  font-weight: 700;
 }
 
 .stock-pieces-note {
@@ -2564,6 +2713,22 @@ input[type="password"]::-ms-clear {
    Thermal Sticker Screen Preview Modal & Card
    ============================================================ */
 
+#fbnPreviewModal .modal-footer {
+  flex-wrap: wrap;
+  align-items: center;
+}
+
+.fbn-preview-copies {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-inline-end: auto;
+}
+
+.fbn-preview-copies input {
+  inline-size: 5rem;
+}
+
 .fbn-preview-wrapper {
   display: inline-block;
   background: #ffffff;
@@ -2706,6 +2871,48 @@ input[type="password"]::-ms-clear {
   font-family: monospace;
   font-weight: 800;
   font-size: 0.72rem;
+}
+
+.thermal-label-sticker.warehouse-qr-label {
+  --warehouse-qr-size: 76px;
+  display: grid;
+  max-inline-size: 100%;
+  grid-template-columns: var(--warehouse-qr-size) minmax(0, 1fr);
+  grid-template-rows: repeat(3, auto);
+  gap: 2px 6px;
+  align-content: center;
+  align-items: center;
+  justify-content: stretch;
+}
+
+.warehouse-qr-symbol {
+  grid-area: 1 / 1 / 4 / 2;
+}
+
+.warehouse-qr-symbol svg {
+  display: block;
+  inline-size: 100%;
+  block-size: auto;
+}
+
+.warehouse-qr-title,
+.warehouse-qr-code,
+.warehouse-qr-price {
+  grid-column: 2;
+  font-size: 0.8rem;
+  line-height: 1.25;
+  font-weight: 800;
+  overflow-wrap: anywhere;
+}
+
+.warehouse-qr-title {
+  max-block-size: 2.5em;
+  overflow: hidden;
+}
+
+.warehouse-qr-code {
+  font-family: monospace;
+  direction: ltr;
 }
 
 /* ============================================================
@@ -2950,6 +3157,30 @@ input[type="password"]::-ms-clear {
     font-size: 6pt !important;
     font-family: monospace !important;
     font-weight: 800 !important;
+  }
+
+  #thermalPrintArea .warehouse-qr-label {
+    --warehouse-qr-size: 17mm;
+    display: grid !important;
+    gap: 0.4mm 1.2mm;
+    justify-content: stretch !important;
+  }
+
+  #thermalPrintArea .warehouse-qr-label.size-50x30 {
+    --warehouse-qr-size: 21mm;
+  }
+
+  #thermalPrintArea .warehouse-qr-label.size-60x40 {
+    --warehouse-qr-size: 27mm;
+  }
+
+  #thermalPrintArea .warehouse-qr-label:last-child {
+    break-after: auto !important;
+    page-break-after: auto !important;
+  }
+
+  #thermalPrintArea :is(.warehouse-qr-title, .warehouse-qr-code, .warehouse-qr-price) {
+    font-size: 7pt;
   }
 }
 

@@ -21,6 +21,15 @@
   let dialogRequest;
   let dialogBusy = false;
   let pendingRemoval;
+  let orderChannel;
+  let channelRemoval = Promise.resolve();
+  let liveOrdersSession;
+  let pendingCountRequest;
+  let orderRefreshTimer;
+  let toastTimer;
+  let toastOrderId;
+  let orderAudio;
+  let invoiceRequest;
 
   const html = value => escapeHtml(value ?? "");
   const numeric = value => Number(value) || 0;
@@ -33,6 +42,9 @@
   const optional = (object, field) => text(object, field) || null;
   const decimal = (object, field) => Number(text(object, field));
   const labelsForOrders = "id, order_number, client_id, client_phone, store_id, status, total_amount, delivery_fee, delivery_address, captain_id, delivery_company_id, created_at, updated_at, store:stores!store_id(name), client:profiles!client_id(full_name, phone)";
+  const invoiceOrderColumns = labelsForOrders + ", tax_amount, discount_amount, payment_method, payment_status, merchant:merchants!merchant_id(name, store_name)";
+  const invoiceItemColumns = "id, product_name, product_price, quantity, total_price, selected_options, product:products!product_id(warehouse_code, store:stores!store_id(name, merchant:merchants!merchant_id(name, store_name)))";
+  const invoiceActionLabel = '<i class="fa-solid fa-print" aria-hidden="true"></i> طباعة الفاتورة';
   const companyColumns = "id, company_name, company_name_en, admin_id, owner_name, owner_email, owner_phone, owner_image_path, governorate, city, address, latitude, longitude, commission_rate, is_active, updated_at";
   const zoneColumns = "id, governorate, city, area, fee, minimum_order_amount, estimated_minutes, is_active, updated_at";
   const captainColumns = "id, contact_phone, status, is_active, is_online, is_available, is_verified, verification_status, rating, rating_count, delivery_company_id, profiles(full_name)";
@@ -72,6 +84,140 @@
 
   async function rows(query, signal) {
     return (await response(query, signal)).data || [];
+  }
+
+  function setPendingOrdersBadge(count) {
+    const badge = $("pendingOrdersBadge");
+    if (!badge) return;
+    badge.hidden = !count;
+    badge.textContent = count ? format(count) : "";
+    if (count) badge.setAttribute("aria-label", `${format(count)} طلب قيد الانتظار`);
+    else badge.removeAttribute("aria-label");
+  }
+
+  async function refreshPendingOrders() {
+    if (!session) return;
+    pendingCountRequest?.abort();
+    const request = new AbortController();
+    pendingCountRequest = request;
+    try {
+      const { count } = await response(supabase.from("orders").select("id", { count: "exact", head: true })
+        .eq("status", "pending"), request.signal);
+      if (pendingCountRequest === request) setPendingOrdersBadge(count);
+    } catch (error) {
+      if (!request.signal.aborted) console.warn("تعذّر إحصاء الطلبات قيد الانتظار", error);
+    } finally {
+      if (pendingCountRequest === request) pendingCountRequest = null;
+    }
+  }
+
+  function activateOrderAudio() {
+    const Audio = window.AudioContext || window.webkitAudioContext;
+    if (!Audio) return;
+    try {
+      orderAudio ||= new Audio();
+      if (orderAudio.state === "suspended") orderAudio.resume().catch(() => {});
+    } catch (_) {
+      // The visual notification remains available when audio is blocked.
+    }
+  }
+
+  function playOrderSound() {
+    if (orderAudio?.state !== "running") return;
+    const start = orderAudio.currentTime;
+    for (const [index, pitch] of [554, 740].entries()) {
+      const time = start + index * 0.09;
+      const tone = orderAudio.createOscillator();
+      const gain = orderAudio.createGain();
+      tone.frequency.value = pitch;
+      gain.gain.setValueAtTime(0.0001, time);
+      gain.gain.exponentialRampToValueAtTime(0.07, time + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.0001, time + 0.14);
+      tone.connect(gain);
+      gain.connect(orderAudio.destination);
+      tone.onended = () => { tone.disconnect(); gain.disconnect(); };
+      tone.start(time);
+      tone.stop(time + 0.15);
+    }
+  }
+
+  function hideOrderToast() {
+    clearTimeout(toastTimer);
+    toastOrderId = null;
+    const toast = $("adminOrderToast");
+    if (toast) {
+      toast.hidden = true;
+      toast.replaceChildren();
+    }
+  }
+
+  async function notifyNewOrder(order, liveSession) {
+    if (!order?.id || liveOrdersSession !== liveSession) return;
+    playOrderSound();
+    const toast = $("adminOrderToast");
+    if (!toast) return;
+    hideOrderToast();
+    toastOrderId = order.id;
+    toast.innerHTML = `<p class="admin-order-toast-message" role="status"><strong>طلب جديد #${html(orderNumber(order))}</strong>
+      <span><bdi data-order-toast-customer>${html(order.client_phone || "العميل")}</bdi> · ${money(order.total_amount)}</span></p>
+      <div class="admin-order-toast-actions"><button type="button" class="btn btn-primary btn-sm" data-order-toast-invoice>
+        <i class="fa-solid fa-print" aria-hidden="true"></i> عرض وطباعة الفاتورة</button>
+        <button type="button" class="btn btn-outline btn-sm" data-order-toast-close aria-label="إغلاق إشعار الطلب">×</button></div>`;
+    toast.hidden = false;
+    toastTimer = setTimeout(hideOrderToast, 15000);
+
+    try {
+      const [record] = await rows(supabase.from("orders").select("client:profiles!client_id(full_name, phone)")
+        .eq("id", order.id).limit(1));
+      if (liveOrdersSession !== liveSession || toastOrderId !== order.id) return;
+      const customer = toast.querySelector("[data-order-toast-customer]");
+      customer.textContent = record?.client?.full_name || order.client_phone || record?.client?.phone || "العميل";
+    } catch (error) {
+      if (liveOrdersSession === liveSession) console.warn("تعذّر جلب اسم عميل الطلب", error);
+    }
+  }
+
+  function scheduleOrdersRefresh() {
+    clearTimeout(orderRefreshTimer);
+    orderRefreshTimer = setTimeout(() => {
+      refreshPendingOrders();
+      const view = views.adminOrdersTab;
+      if (view && activeView === view) load(view);
+    }, 120);
+  }
+
+  function stopLiveOrders() {
+    liveOrdersSession = null;
+    clearTimeout(orderRefreshTimer);
+    pendingCountRequest?.abort();
+    pendingCountRequest = null;
+    hideOrderToast();
+    setPendingOrdersBadge(0);
+    if (orderChannel) {
+      const channel = orderChannel;
+      orderChannel = null;
+      channelRemoval = Promise.resolve(supabase.removeChannel(channel)).catch(error => {
+        console.warn("تعذّر إغلاق متابعة الطلبات", error);
+      });
+    }
+  }
+
+  async function startLiveOrders() {
+    const liveSession = Symbol();
+    liveOrdersSession = liveSession;
+    refreshPendingOrders();
+    await channelRemoval;
+    if (liveOrdersSession !== liveSession) return;
+    const changes = { schema: "public", table: "orders" };
+    orderChannel = supabase.channel("live-app-orders")
+      .on("postgres_changes", { ...changes, event: "INSERT" }, ({ new: order }) => {
+        if (liveOrdersSession !== liveSession) return;
+        scheduleOrdersRefresh();
+        notifyNewOrder(order, liveSession);
+      })
+      .subscribe(status => {
+        if (status === "SUBSCRIBED" && liveOrdersSession === liveSession) refreshPendingOrders();
+      });
   }
 
   async function collect(build, signal) {
@@ -158,7 +304,8 @@
       html(order.client?.full_name || order.client_phone || order.client?.phone || "—"),
       html(order.store?.name || "—"), badges(states[order.status] || order.status, order.status === "delivered" ? "success" : order.status === "cancelled" ? "danger" : "warning"),
       money(order.total_amount), order.captain_id ? "كابتن" : order.delivery_company_id ? "شركة توصيل" : "غير مسند",
-      actions(["details", "التفاصيل", order.id], ["order-edit", "إدارة", order.id], ["delete", "حذف", order.id, "danger"])
+      actions(["details", "التفاصيل", order.id], ["order-edit", "إدارة", order.id],
+        ["order-print", invoiceActionLabel, order.id], ["delete", "حذف", order.id, "danger"])
     ]);
     const pages = Math.max(1, Math.ceil(result.count / pageSize));
     $("adminOrderPage").textContent = `صفحة ${format(view.page + 1)} من ${format(pages)} · ${format(result.count)} طلب`;
@@ -406,6 +553,102 @@
     return values.join(" · ");
   }
 
+  function addressKey(value) {
+    return String(value ?? "").normalize("NFKD").toLowerCase()
+      .replace(/[\p{M}ـ]/gu, "").replace(/ى/g, "ي").replace(/ة/g, "ه")
+      .replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+  }
+
+  async function invoiceDeliveryZone(address) {
+    const normalized = addressKey(address);
+    if (!normalized) return "—";
+    try {
+      const zones = await collect(() => supabase.from("delivery_zone_pricing")
+        .select("id, governorate, city, area").eq("is_active", true));
+      let bestScore = 0;
+      const matches = new Set();
+      for (const zone of zones) {
+        const matched = [zone.governorate, zone.city, zone.area].map(part => {
+          const key = addressKey(part);
+          return key && ` ${normalized} `.includes(` ${key} `) ? part : "";
+        });
+        const score = matched.reduce((total, part, index) => total + (part ? 2 ** index : 0), 0);
+        if (!score || score < bestScore) continue;
+        if (score > bestScore) matches.clear();
+        bestScore = score;
+        matches.add([...new Set(matched.filter(Boolean))].join(" / "));
+      }
+      return matches.size === 1 ? matches.values().next().value : "—";
+    } catch (error) {
+      console.warn("تعذّر تحديد منطقة التوصيل للفاتورة", error);
+      return "—";
+    }
+  }
+
+  function invoiceMarkup(order, items, zone, qrSvg) {
+    const storeName = order.store?.name || order.merchant?.store_name || order.merchant?.name;
+    const itemRows = items.map(item => {
+      const store = item.product?.store;
+      const merchant = store?.merchant?.name || store?.merchant?.store_name || store?.name || storeName;
+      return `<tr><td><strong>${html(item.product_name)}</strong><small>${html(readableOptions(item.selected_options))}</small></td>
+        <td><bdi>${html(item.product?.warehouse_code || "—")}</bdi></td><td>${html(merchant || "—")}</td>
+        <td>${format(item.quantity)}</td><td>${money(item.product_price)}</td><td>${money(item.total_price)}</td></tr>`;
+    }).join("");
+    const subtotal = Math.max(0, numeric(order.total_amount) - numeric(order.delivery_fee) - numeric(order.tax_amount) + numeric(order.discount_amount));
+    return `<article class="admin-order-invoice" lang="ar" dir="rtl">
+      <header class="admin-invoice-header"><img src="logo.png" alt="" width="56" height="56"><div><h1>سوق التل</h1>
+        <p>فاتورة طلب التطبيق <bdi>#${html(orderNumber(order))}</bdi></p></div></header>
+      <div class="admin-invoice-facts">${detailList([
+        ["وقت الطلب", when(order.created_at)], ["المتجر", storeName],
+        ["طريقة الدفع", paymentMethod[order.payment_method] || order.payment_method],
+        ["حالة الدفع", paymentStatus[order.payment_status] || order.payment_status],
+        ["العميل", order.client?.full_name], ["الهاتف", order.client_phone || order.client?.phone],
+        ["العنوان", order.delivery_address], ["المنطقة", zone]
+      ])}</div>
+      <table class="admin-invoice-items"><thead><tr><th>الصنف</th><th>كود المخزن</th><th>التاجر</th>
+        <th>الكمية</th><th>سعر الوحدة</th><th>الإجمالي</th></tr></thead>
+        <tbody>${itemRows || '<tr><td colspan="6">لا توجد أصناف مسجلة.</td></tr>'}</tbody></table>
+      <div class="admin-invoice-totals">${detailList([
+        ["قيمة المنتجات", money(subtotal)], ["رسوم التوصيل", money(order.delivery_fee)],
+        ["الخصم", money(order.discount_amount)], ["الضريبة", money(order.tax_amount)], ["الإجمالي", money(order.total_amount)]
+      ])}</div>
+      <div class="admin-invoice-qr" aria-label="رمز QR لرقم الطلب">${qrSvg}</div>
+      </article>`;
+  }
+
+  async function printAppOrderInvoice(orderId) {
+    if (!orderId || !session || invoiceRequest) return;
+    const request = Symbol();
+    invoiceRequest = request;
+    const printArea = $("adminDeliveryPrint");
+    try {
+      const [[record], items] = await Promise.all([
+        rows(supabase.from("orders").select(invoiceOrderColumns).eq("id", orderId).limit(1)),
+        collect(() => supabase.from("order_items").select(invoiceItemColumns).eq("order_id", orderId))
+      ]);
+      if (invoiceRequest !== request) return;
+      if (!record) throw new Error("الطلب غير موجود.");
+      const zone = await invoiceDeliveryZone(record.delivery_address);
+      if (invoiceRequest !== request) return;
+      const qr = createAdminQrSvg(orderNumber(record));
+      if (!qr) throw new Error("تعذّر توليد رمز QR للفاتورة.");
+      printArea.innerHTML = invoiceMarkup(record, items, zone, qr);
+      const logo = printArea.querySelector(".admin-invoice-header img");
+      if (logo?.decode) await logo.decode().catch(() => {});
+      if (invoiceRequest !== request) return;
+      document.body.classList.add("order-invoice-printing");
+      window.print();
+    } catch (error) {
+      if (invoiceRequest === request) alert(`تعذّر طباعة الفاتورة. ${error.message}`);
+    } finally {
+      if (invoiceRequest === request) {
+        document.body.classList.remove("order-invoice-printing");
+        printArea.replaceChildren();
+        invoiceRequest = null;
+      }
+    }
+  }
+
   async function openOrder(order, mode) {
     const request = Symbol();
     dialogRequest = request;
@@ -466,7 +709,9 @@
           <table class="delivery-admin-table"><thead><tr><th>الصنف</th><th>الكمية</th><th>سعر الوحدة</th><th>الإجمالي</th></tr></thead>
           <tbody>${itemRows || '<tr><td colspan="4">لا توجد أصناف مسجلة.</td></tr>'}</tbody></table></div>` +
         detailList([["قيمة المنتجات", money(subtotal)], ["الخصم", money(record.discount_amount)],
-          ["رسوم التوصيل", money(record.delivery_fee)], ["الضريبة", money(record.tax_amount)], ["الإجمالي", money(record.total_amount)]]));
+          ["رسوم التوصيل", money(record.delivery_fee)], ["الضريبة", money(record.tax_amount)], ["الإجمالي", money(record.total_amount)]]) +
+        `<div class="table-actions delivery-dialog-actions"><button type="button" class="btn btn-primary btn-sm"
+          data-print-app-order="${html(record.id)}">${invoiceActionLabel}</button></div>`);
     } catch (error) {
       if (dialogRequest === request) dialogMessage(error.message, true);
     }
@@ -566,6 +811,9 @@
       else params.p_captain_id = id;
     }
     await response(supabase.rpc("admin_manage_delivery_order", params));
+    if (action === "status" && typeof loadInventory === "function") {
+      loadInventory().catch(error => console.warn("تعذّر تحديث المخزون بعد تغيير حالة الطلب", error));
+    }
   }
 
   async function handleEditor(event) {
@@ -589,6 +837,7 @@
         await matchingWrite(supabase.from(table).delete().eq("id", record.id), record.updated_at);
       } else await saveOrder(action, data);
       if (activeSession !== session) return;
+      if (remoteView?.key === "orders") refreshPendingOrders();
       $("adminDeliveryDialog").close();
       if (await load(remoteView)) alertFor(remoteView, action === "delete" ? "تم الحذف." : "تم الحفظ.");
     } catch (error) {
@@ -613,6 +862,7 @@
       await load(view);
     } else if (action === "export") exportCaptains(view);
     else if (action === "print") printCaptains(view);
+    else if (action === "order-print") await printAppOrderInvoice(id);
     else if (action === "details" || action === "order-edit") {
       if (record) await openOrder(record, action);
     } else if (action === "new" || action === "edit") {
@@ -680,9 +930,12 @@
 
   function setSession(id) {
     if (session === (id || null)) return;
+    stopLiveOrders();
     session = id || null;
     activeView = null;
     dialogRequest = null;
+    invoiceRequest = null;
+    document.body.classList.remove("order-invoice-printing");
     const dialog = $("adminDeliveryDialog");
     if (dialog.open) dialog.close();
     $("adminDeliveryDialogBody").replaceChildren();
@@ -698,6 +951,7 @@
       view.node.querySelector(".dashboard-stats")?.replaceChildren();
       alertFor(view, "");
     }
+    if (session) startLiveOrders().catch(error => console.warn("تعذّر متابعة الطلبات الجديدة", error));
   }
 
   function show(tab) {
@@ -728,6 +982,8 @@
     const dialog = $("adminDeliveryDialog");
     dialog.addEventListener("click", event => {
       if (event.target.closest("[data-close-delivery-dialog]") && !dialogBusy) dialog.close();
+      const printButton = event.target.closest("[data-print-app-order]");
+      if (printButton) printAppOrderInvoice(printButton.dataset.printAppOrder);
     });
     dialog.addEventListener("submit", handleEditor);
     dialog.addEventListener("change", event => {
@@ -742,7 +998,13 @@
       pendingRemoval = null;
       $("adminDeliveryDialogBody").replaceChildren();
     });
+    $("adminOrderToast")?.addEventListener("click", event => {
+      if (event.target.closest("[data-order-toast-close]")) hideOrderToast();
+      if (event.target.closest("[data-order-toast-invoice]")) printAppOrderInvoice(toastOrderId);
+    });
+    document.addEventListener("pointerdown", activateOrderAudio);
+    document.addEventListener("keydown", activateOrderAudio);
   }
 
-  window.AdminOrdersDelivery = { init, setSession, show };
+  window.AdminOrdersDelivery = { init, setSession, show, printAppOrderInvoice };
 })();

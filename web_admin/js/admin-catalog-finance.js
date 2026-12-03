@@ -146,7 +146,7 @@
     const [stores, categories] = await Promise.all([
       lookup("stores", "id, name", signal), lookup("categories", "id, name", signal)
     ]);
-    let query = supabase.from("products").select("id, name, store_id, category_id, price, stock_quantity, in_stock, is_active, image_url, sku, barcode, is_featured, review_status, updated_at",
+    let query = supabase.from("products").select("id, name, store_id, category_id, price, stock_quantity, in_stock, is_active, image_url, sku, barcode, warehouse_code, is_featured, review_status, updated_at",
       { count: "exact" });
     if (filters.get("store")) query = query.eq("store_id", filters.get("store"));
     if (filters.get("category")) query = query.eq("category_id", filters.get("category"));
@@ -167,7 +167,10 @@
     const categories = new Map(data.categories.map(category => [category.id, category.name]));
     fillTable(view, data.list, product => [
       `<input type="checkbox" data-catalog-select value="${e(product.id)}" aria-label="تحديد ${e(product.name)}"${view.selected.has(product.id) ? " checked" : ""}>`,
-      thumb(product.image_url) + e(product.name), e(stores.get(product.store_id) || "—"), e(categories.get(product.category_id) || "—"),
+      thumb(product.image_url) + e(product.name) + (product.warehouse_code
+        ? `<div class="meta-tags-container"><span class="meta-tag badge-sku">كود المخزن <bdi>${e(product.warehouse_code)}</bdi></span></div>`
+        : ""),
+      e(stores.get(product.store_id) || "—"), e(categories.get(product.category_id) || "—"),
       money(product.price), amount(product.stock_quantity),
       badge(product.is_active ? "ظاهر" : "مخفي", product.is_active ? "success" : "warning"),
       badge(review[product.review_status] || "—", product.review_status === "approved" ? "success" : "warning"),

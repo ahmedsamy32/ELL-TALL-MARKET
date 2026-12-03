@@ -25,6 +25,7 @@
   <!-- JsBarcode library for Code 128 / EAN thermal barcode printing -->
   <!--suppress JSUnresolvedLibraryURL -->
   <script src="https://cdn.jsdelivr.net/npm/jsbarcode@3.11.6/dist/JsBarcode.all.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.min.js"></script>
   <!-- SheetJS / xlsx for Bulk Excel/CSV Import -->
   <!--suppress JSUnresolvedLibraryURL -->
   <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
@@ -122,6 +123,7 @@
           <h2>الطلبات والتوصيل</h2>
           <button type="button" class="nav-tab" data-tab="adminOrdersTab">
             <i class="fa-solid fa-clipboard-list" aria-hidden="true"></i><span>إدارة الطلبات</span>
+            <span id="pendingOrdersBadge" class="pending-orders-badge" hidden></span>
           </button>
           <button type="button" class="nav-tab" data-tab="adminDeliveryCompaniesTab">
             <i class="fa-solid fa-truck-fast" aria-hidden="true"></i><span>شركات التوصيل</span>
@@ -701,6 +703,11 @@
             </div>
           </div>
 
+          <div class="form-group">
+            <label for="productWarehouseCode"><i class="fa-solid fa-warehouse" aria-hidden="true"></i> كود المستودع الداخلي</label>
+            <input type="text" id="productWarehouseCode" class="warehouse-code-input" dir="ltr" placeholder="يُعيّن عند الحفظ" readonly>
+          </div>
+
           <!-- Brand / Manufacturer -->
           <div class="form-group">
             <label for="productBrand"><i class="fa-solid fa-award"></i> البراند / الماركة (Brand)</label>
@@ -881,7 +888,7 @@
           <i class="fa-solid fa-barcode"></i> مسح باركود البيع السريع
         </label>
         <div class="input-with-action">
-          <input type="text" id="posBarcodeScanner" placeholder="امسح باركود السلعة هنا..." autocomplete="off">
+          <input type="text" id="posBarcodeScanner" placeholder="امسح كود المخزن أو الباركود أو SKU…" autocomplete="off">
           <button type="button" id="btnScanPosCamera" class="btn btn-secondary" onclick="openCameraModalForPos()" title="مسح باستخدام الكاميرا">
             <i class="fa-solid fa-camera"></i> الكاميرا
           </button>
@@ -981,7 +988,7 @@
       <div class="form-grid inventory-filter-grid">
         <div class="form-group">
           <label for="searchInventory" class="sr-only">بحث في المخزون</label>
-          <input type="text" id="searchInventory" placeholder="ابحث باسم السلعة، الباركود، كود الصنف أو الماركة..." aria-label="ابحث باسم السلعة أو الباركود أو كود الصنف أو الماركة" title="بحث في المخزون">
+          <input type="text" id="searchInventory" placeholder="ابحث بالاسم أو كود المخزن أو الباركود أو SKU…" aria-label="ابحث بالاسم أو كود المخزن أو الباركود أو كود الصنف أو الماركة" title="بحث في المخزون">
         </div>
         <div class="form-group">
           <label for="filterCategory" class="sr-only">تصفية حسب القسم</label>
@@ -1026,7 +1033,7 @@
           <i class="fa-solid fa-tags text-primary"></i>
           <div>
             <h3>نظام توليد وطباعة ملصقات التتبع الداخلي (FBN Item Labels)</h3>
-            <p class="subtitle">توليد وطباعة باركود Code 128 لطابعات الملصقات الحرارية (Thermal Stickers) على غرار نظام Noon FBN</p>
+            <p class="subtitle">طباعة ملصقات QR حرارية تحمل كود المخزن واسم السلعة والسعر</p>
           </div>
         </div>
         <div class="card-title-actions">
@@ -1105,7 +1112,7 @@
               <th>السلعة / المنتج</th>
               <th>المورّد الشريك</th>
               <th>المواصفات (اللون / المقاس)</th>
-              <th>باركود التتبع FBN (Code 128)</th>
+              <th>كود المخزن</th>
               <th>الباركود الأصلي</th>
               <th>المخزون</th>
               <th style="width: 140px; text-align: center;">عدد الملصقات</th>
@@ -1124,6 +1131,7 @@
   </div>
 
   <div id="adminDeliveryPrint" lang="ar" dir="rtl"></div>
+  <div id="adminOrderToast" class="admin-order-toast" hidden></div>
   <dialog id="adminDeliveryDialog" class="modal-content delivery-admin-dialog" aria-labelledby="adminDeliveryDialogTitle">
     <header class="modal-header">
       <h2 id="adminDeliveryDialogTitle" class="modal-title"></h2>
@@ -1265,6 +1273,11 @@
               <input type="text" id="modalEditSku" dir="ltr" style="text-transform: uppercase; font-family: monospace;" placeholder="مثال: ABW-SWD-45G-4013">
               <button type="button" class="btn btn-secondary" onclick="generateProductSku('modalEdit')">توليد SKU</button>
             </div>
+          </div>
+
+          <div class="form-group">
+            <label for="modalEditWarehouseCode"><i class="fa-solid fa-warehouse" aria-hidden="true"></i> كود المستودع الداخلي</label>
+            <input type="text" id="modalEditWarehouseCode" class="warehouse-code-input" dir="ltr" placeholder="يُعيّن عند الحفظ" readonly>
           </div>
 
           <!-- Brand / Manufacturer -->
@@ -1481,6 +1494,10 @@
         </div>
       </div>
       <div class="modal-footer">
+        <label class="fbn-preview-copies" for="fbnPreviewCopies">
+          عدد النسخ
+          <input type="number" id="fbnPreviewCopies" value="1" min="1" max="999" step="1" required>
+        </label>
         <button type="button" class="btn btn-secondary" onclick="closeFbnPreviewModal()">إلغاء</button>
         <button type="button" class="btn btn-primary" id="btnModalPrintSingle" onclick="printSingleFbnFromModal()">
           <i class="fa-solid fa-print"></i> <span>طباعة هذا الملصق</span>
