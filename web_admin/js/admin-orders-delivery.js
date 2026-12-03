@@ -42,8 +42,8 @@
   const optional = (object, field) => text(object, field) || null;
   const decimal = (object, field) => Number(text(object, field));
   const labelsForOrders = "id, order_number, client_id, client_phone, store_id, status, total_amount, delivery_fee, delivery_address, captain_id, delivery_company_id, created_at, updated_at, store:stores!store_id(name), client:profiles!client_id(full_name, phone)";
-  const invoiceOrderColumns = labelsForOrders + ", tax_amount, discount_amount, payment_method, payment_status, merchant:merchants!merchant_id(name, store_name)";
-  const invoiceItemColumns = "id, product_name, product_price, quantity, total_price, selected_options, product:products!product_id(store:stores!store_id(name, merchant:merchants!merchant_id(name, store_name)))";
+  const invoiceOrderColumns = labelsForOrders + ", tax_amount, discount_amount, payment_method, payment_status, delivery_notes, merchant:merchants!merchant_id(name, store_name)";
+  const invoiceItemColumns = "id, product_name, product_price, quantity, total_price, selected_options, product:products!product_id(warehouse_code, store:stores!store_id(name, merchant:merchants!merchant_id(name, store_name)))";
   const invoiceActionLabel = '<i class="fa-solid fa-print" aria-hidden="true"></i> طباعة الفاتورة';
   const companyColumns = "id, company_name, company_name_en, admin_id, owner_name, owner_email, owner_phone, owner_image_path, governorate, city, address, latitude, longitude, commission_rate, is_active, updated_at";
   const zoneColumns = "id, governorate, city, area, fee, minimum_order_amount, estimated_minutes, is_active, updated_at";
@@ -585,16 +585,29 @@
     }
   }
 
+  function invoiceDetails(entries) {
+    return `<dl class="inv-detail-list">${entries.map(([label, value, type]) => {
+      const content = html(value || "—");
+      const detail = type === "phone" ? `<bdi dir="ltr">${content}</bdi>`
+        : type === "status" && value ? `<span class="inv-status-badge">${content}</span>` : content;
+      return `<div><dt>${label}</dt><dd>${detail}</dd></div>`;
+    }).join("")}</dl>`;
+  }
+
   function invoiceMarkup(order, items, zone, qrSvg) {
     const storeName = order.store?.name || order.merchant?.store_name || order.merchant?.name;
-    const itemRows = items.map(item => {
+    const notes = order.delivery_notes?.trim();
+    const itemRows = items.map((item, index) => {
       const store = item.product?.store;
       const merchant = store?.merchant?.name || store?.merchant?.store_name || store?.name || storeName;
       const options = readableOptions(item.selected_options);
+      const warehouseCode = item.product?.warehouse_code;
       return `<tr>
+        <td>${index + 1}</td>
         <td>
-          <strong class="admin-invoice-item-name">${html(item.product_name)}</strong>
-          ${options ? `<small class="admin-invoice-item-options">${html(options)}</small>` : ""}
+          <strong class="inv-item-name">${html(item.product_name)}</strong>
+          ${options ? `<small class="inv-item-detail">${html(options)}</small>` : ""}
+          ${warehouseCode ? `<small class="inv-item-detail">كود المخزن <bdi dir="ltr">${html(warehouseCode)}</bdi></small>` : ""}
         </td>
         <td>${html(merchant || "—")}</td>
         <td>${format(item.quantity)}</td>
@@ -602,26 +615,81 @@
         <td>${money(item.total_price)}</td>
       </tr>`;
     }).join("");
-    const subtotal = Math.max(0, numeric(order.total_amount) - numeric(order.delivery_fee) - numeric(order.tax_amount) + numeric(order.discount_amount));
+    const discount = Math.abs(numeric(order.discount_amount));
+    const subtotal = Math.max(0, numeric(order.total_amount) - numeric(order.delivery_fee) - numeric(order.tax_amount) + discount);
+
     return `<article class="admin-order-invoice" lang="ar" dir="rtl">
-      <header class="admin-invoice-header"><img src="logo.png" alt="" width="56" height="56"><div><h1>سوق التل</h1>
-        <p>فاتورة طلب <bdi>#${html(orderNumber(order))}</bdi></p></div></header>
-      <div class="admin-invoice-facts">${detailList([
-        ["وقت الطلب", when(order.created_at)], ["المتجر", storeName],
-        ["طريقة الدفع", paymentMethod[order.payment_method] || order.payment_method],
-        ["حالة الدفع", paymentStatus[order.payment_status] || order.payment_status],
-        ["العميل", order.client?.full_name], ["الهاتف", order.client_phone || order.client?.phone],
-        ["العنوان", order.delivery_address], ["المنطقة", zone]
-      ])}</div>
-      <table class="admin-invoice-items"><thead><tr><th>الصنف</th><th>التاجر</th>
-        <th>الكمية</th><th>سعر الوحدة</th><th>الإجمالي</th></tr></thead>
-        <tbody>${itemRows || '<tr><td colspan="5">لا توجد أصناف مسجلة.</td></tr>'}</tbody></table>
-      <div class="admin-invoice-totals">${detailList([
-        ["قيمة المنتجات", money(subtotal)], ["رسوم التوصيل", money(order.delivery_fee)],
-        ["الخصم", money(order.discount_amount)], ["الضريبة", money(order.tax_amount)], ["الإجمالي", money(order.total_amount)]
-      ])}</div>
-      <div class="admin-invoice-qr" aria-label="رمز QR لرقم الطلب">${qrSvg}</div>
-      </article>`;
+      <header class="inv-header">
+        <div class="inv-brand">
+          <img src="logo.png" alt="" width="60" height="60">
+          <div><h1>سوق التل</h1><p>منصة التسوق والتوصيل السريع</p></div>
+        </div>
+        <div class="inv-badge-box">
+          <h2>فاتورة طلب</h2>
+          <bdi dir="ltr">#${html(orderNumber(order))}</bdi>
+          <p>${html(when(order.created_at))}</p>
+        </div>
+      </header>
+
+      <div class="inv-meta-grid">
+        <section class="inv-info-card">
+          <h2>بيانات العميل والتوصيل</h2>
+          ${invoiceDetails([
+            ["اسم العميل", order.client?.full_name],
+            ["رقم الهاتف", order.client_phone || order.client?.phone, "phone"],
+            ["المنطقة / المحافظة", zone],
+            ["العنوان التفصيلي", order.delivery_address],
+            ...(notes ? [["ملاحظات العميل", notes]] : [])
+          ])}
+        </section>
+        <section class="inv-info-card">
+          <h2>تفاصيل الطلب والدفع</h2>
+          ${invoiceDetails([
+            ["المتجر / التاجر", storeName],
+            ["طريقة الدفع", paymentMethod[order.payment_method] || order.payment_method],
+            ["حالة الدفع", paymentStatus[order.payment_status] || order.payment_status, "status"],
+            ["حالة الطلب", states[order.status] || order.status, "status"]
+          ])}
+        </section>
+      </div>
+
+      <table class="inv-items-table">
+        <thead><tr>
+          <th scope="col">م</th><th scope="col">الصنف والمواصفات</th><th scope="col">التاجر</th>
+          <th scope="col">الكمية</th><th scope="col">سعر الوحدة</th><th scope="col">الإجمالي</th>
+        </tr></thead>
+        <tbody>${itemRows || '<tr><td colspan="6">لا توجد أصناف مسجلة.</td></tr>'}</tbody>
+      </table>
+
+      <div class="inv-bottom-grid">
+        <section class="inv-qr-card">
+          <div class="inv-qr-symbol" aria-label="رمز QR لرقم الطلب">${qrSvg}</div>
+          <div>
+            <h2>رمز التحقق السريع</h2>
+            <p>يُمسح بواسطة الكابتن أو أمين المخزن لتأكيد التجهيز والتسليم</p>
+            <p class="inv-thanks">شكراً لتسوقكم مع سوق التل</p>
+          </div>
+        </section>
+
+        <section class="inv-totals-card">
+          <h2>ملخص الحساب</h2>
+          <table aria-label="ملخص الحساب">
+            <tbody>
+              <tr><th scope="row">قيمة المنتجات</th><td>${money(subtotal)}</td></tr>
+              <tr><th scope="row">رسوم التوصيل</th><td>${money(order.delivery_fee)}</td></tr>
+              <tr><th scope="row">الخصم</th><td><bdi dir="ltr">- ${discount ? money(discount) : "0 ج.م"}</bdi></td></tr>
+              <tr><th scope="row">الضريبة</th><td>${money(order.tax_amount)}</td></tr>
+            </tbody>
+            <tfoot><tr><th scope="row">الإجمالي النهائي المستحق</th><td>${money(order.total_amount)}</td></tr></tfoot>
+          </table>
+        </section>
+      </div>
+
+      <footer class="inv-footer-sign">
+        <div>توقيع المستلم <span aria-hidden="true"></span></div>
+        <p>تاريخ الطباعة <bdi>${html(when(new Date().toISOString()))}</bdi></p>
+      </footer>
+    </article>`;
   }
 
   async function printAppOrderInvoice(orderId) {
@@ -641,7 +709,7 @@
       const qr = createAdminQrSvg(orderNumber(record));
       if (!qr) throw new Error("تعذّر توليد رمز QR للفاتورة.");
       printArea.innerHTML = invoiceMarkup(record, items, zone, qr);
-      const logo = printArea.querySelector(".admin-invoice-header img");
+      const logo = printArea.querySelector(".inv-brand img");
       if (logo?.decode) await logo.decode().catch(() => {});
       if (invoiceRequest !== request) return;
       document.body.classList.add("order-invoice-printing");
