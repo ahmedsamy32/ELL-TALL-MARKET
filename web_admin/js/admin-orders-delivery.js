@@ -42,8 +42,8 @@
   const optional = (object, field) => text(object, field) || null;
   const decimal = (object, field) => Number(text(object, field));
   const labelsForOrders = "id, order_number, client_id, client_phone, store_id, status, total_amount, delivery_fee, delivery_address, captain_id, delivery_company_id, created_at, updated_at, store:stores!store_id(name), client:profiles!client_id(full_name, phone)";
-  const invoiceOrderColumns = labelsForOrders + ", tax_amount, discount_amount, payment_method, payment_status, delivery_notes, merchant:merchants!merchant_id(name, store_name)";
-  const invoiceItemColumns = "id, product_name, product_price, quantity, total_price, selected_options, product:products!product_id(warehouse_code, store:stores!store_id(name, merchant:merchants!merchant_id(name, store_name)))";
+  const invoiceOrderColumns = labelsForOrders + ", tax_amount, discount_amount, payment_method, delivery_notes, merchant:merchants!merchant_id(name, store_name)";
+  const invoiceItemColumns = "*, product:products!product_id(warehouse_code, store:stores!store_id(name, merchant:merchants!merchant_id(name, store_name)))";
   const invoiceActionLabel = '<i class="fa-solid fa-print" aria-hidden="true"></i> طباعة الفاتورة';
   const companyColumns = "id, company_name, company_name_en, admin_id, owner_name, owner_email, owner_phone, owner_image_path, governorate, city, address, latitude, longitude, commission_rate, is_active, updated_at";
   const zoneColumns = "id, governorate, city, area, fee, minimum_order_amount, estimated_minutes, is_active, updated_at";
@@ -588,10 +588,33 @@
   function invoiceDetails(entries) {
     return `<dl class="inv-detail-list">${entries.map(([label, value, type]) => {
       const content = html(value || "—");
-      const detail = type === "phone" ? `<bdi dir="ltr">${content}</bdi>`
-        : type === "status" && value ? `<span class="inv-status-badge">${content}</span>` : content;
+      const detail = type === "phone" ? `<bdi dir="ltr">${content}</bdi>` : content;
       return `<div><dt>${label}</dt><dd>${detail}</dd></div>`;
     }).join("")}</dl>`;
+  }
+
+  const invoiceTypeSeparator = /(?:\s*[·|]\s*)?النوع\s*[:：]\s*/u;
+
+  const invoiceOptionSeparator = /[·|\r\n]/u;
+
+  function invoiceVariantLabel(value) {
+    if (typeof value === "string") {
+      const [, labeledType] = value.split(invoiceTypeSeparator, 2);
+      return labeledType === undefined ? value.trim() : labeledType.split(invoiceOptionSeparator, 1)[0].trim();
+    }
+    if (Array.isArray(value)) {
+      return [...new Set(value.map(invoiceVariantLabel).filter(Boolean))].join(" · ");
+    }
+    if (!value || typeof value !== "object") return "";
+
+    for (const key of ["النوع", "variant_name", "selected_variant", "value", "label", "type", "name", "options", "selected_options"]) {
+      const label = invoiceVariantLabel(value[key]);
+      if (label) return label;
+    }
+
+    return [...new Set(Object.entries(value)
+      .filter(([key]) => !/^(addons|id|variant_id|sku|price|price_modifier|stock_quantity|source)$/i.test(key))
+      .map(([, option]) => invoiceVariantLabel(option)).filter(Boolean))].join(" · ");
   }
 
   function invoiceMarkup(order, items, zone, qrSvg) {
@@ -600,15 +623,18 @@
     const itemRows = items.map((item, index) => {
       const store = item.product?.store;
       const merchant = store?.merchant?.name || store?.merchant?.store_name || store?.name || storeName;
-      const options = readableOptions(item.selected_options);
+      const [productName, typeInName] = String(item.product_name ?? "").split(invoiceTypeSeparator, 2);
+      const variant = invoiceVariantLabel(item.variant_name) || invoiceVariantLabel(item.selected_variant)
+        || invoiceVariantLabel(item.options) || invoiceVariantLabel(item.selected_options)
+        || typeInName?.split(invoiceOptionSeparator, 1)[0].trim();
       const warehouseCode = item.product?.warehouse_code;
       return `<tr>
         <td>${index + 1}</td>
         <td>
-          <strong class="inv-item-name">${html(item.product_name)}</strong>
-          ${options ? `<small class="inv-item-detail">${html(options)}</small>` : ""}
+          <strong class="inv-item-name">${html(productName.trim() || "—")}</strong>
           ${warehouseCode ? `<small class="inv-item-detail">كود المخزن <bdi dir="ltr">${html(warehouseCode)}</bdi></small>` : ""}
         </td>
+        <td>${html(variant || "—")}</td>
         <td>${html(merchant || "—")}</td>
         <td>${format(item.quantity)}</td>
         <td>${money(item.product_price)}</td>
@@ -625,7 +651,7 @@
           <div><h1>سوق التل</h1><p>منصة التسوق والتوصيل السريع</p></div>
         </div>
         <div class="inv-badge-box">
-          <h2>فاتورة طلب</h2>
+          <h2>فاتورة رقم</h2>
           <bdi dir="ltr">#${html(orderNumber(order))}</bdi>
           <p>${html(when(order.created_at))}</p>
         </div>
@@ -643,22 +669,20 @@
           ])}
         </section>
         <section class="inv-info-card">
-          <h2>تفاصيل الطلب والدفع</h2>
+          <h2>تفاصيل الطلب</h2>
           ${invoiceDetails([
-            ["المتجر / التاجر", storeName],
-            ["طريقة الدفع", paymentMethod[order.payment_method] || order.payment_method],
-            ["حالة الدفع", paymentStatus[order.payment_status] || order.payment_status, "status"],
-            ["حالة الطلب", states[order.status] || order.status, "status"]
+            ["المتجر", storeName],
+            ["طريقة الدفع", paymentMethod[order.payment_method] || order.payment_method]
           ])}
         </section>
       </div>
 
       <table class="inv-items-table">
         <thead><tr>
-          <th scope="col">م</th><th scope="col">الصنف والمواصفات</th><th scope="col">التاجر</th>
+          <th scope="col">م</th><th scope="col">الصنف</th><th scope="col">النوع</th><th scope="col">التاجر</th>
           <th scope="col">الكمية</th><th scope="col">سعر الوحدة</th><th scope="col">الإجمالي</th>
         </tr></thead>
-        <tbody>${itemRows || '<tr><td colspan="6">لا توجد أصناف مسجلة.</td></tr>'}</tbody>
+        <tbody>${itemRows || '<tr><td colspan="7">لا توجد أصناف مسجلة.</td></tr>'}</tbody>
       </table>
 
       <div class="inv-bottom-grid">
