@@ -3,6 +3,7 @@ import 'package:ell_tall_market/models/product_model.dart';
 import 'package:ell_tall_market/models/store_model.dart';
 import 'package:ell_tall_market/models/category_model.dart';
 import 'package:ell_tall_market/core/logger.dart';
+import 'package:ell_tall_market/services/product_service.dart';
 
 class SearchResult {
   final List<ProductModel> products;
@@ -25,6 +26,7 @@ class UniversalSearchService {
   Future<SearchResult> search(
     String query, {
     List<String>? allowedStoreIds,
+    int productLimit = 20,
   }) async {
     if (query.trim().isEmpty) {
       return SearchResult(products: [], stores: [], categories: []);
@@ -44,6 +46,7 @@ class UniversalSearchService {
       final productsFuture = _searchProducts(
         query,
         allowedStoreIds: allowedStoreIds,
+        resultLimit: productLimit,
       );
       final storesFuture = _searchStores(
         query,
@@ -69,6 +72,7 @@ class UniversalSearchService {
   Future<List<ProductModel>> _searchProducts(
     String query, {
     List<String>? allowedStoreIds,
+    required int resultLimit,
   }) async {
     try {
       final searchPattern = '%$query%';
@@ -83,12 +87,28 @@ class UniversalSearchService {
         dbQuery = dbQuery.inFilter('store_id', allowedStoreIds);
       }
 
-      final response = await dbQuery.order('name').limit(20);
+      final pageSize = resultLimit * 2;
+      final matches = <ProductModel>[];
+      var listings = <ProductModel>[];
+      var offset = 0;
+      final orderedQuery = dbQuery.order('name').order('id', ascending: true);
 
-      AppLogger.debug('🔍 نتائج بحث المنتجات: ${(response as List).length}');
-      return (response as List)
-          .map((data) => ProductModel.fromMap(data))
-          .toList();
+      while (listings.length < resultLimit) {
+        final page = await orderedQuery.range(offset, offset + pageSize - 1);
+        if (page.isEmpty) break;
+
+        matches.addAll(page.map(ProductModel.fromMap));
+        listings = await ProductService.getMarketplaceProducts(
+          matches,
+          allowedStoreIds: allowedStoreIds,
+        );
+        if (page.length < pageSize) break;
+        offset += page.length;
+      }
+
+      final results = listings.take(resultLimit).toList(growable: false);
+      AppLogger.debug('🔍 نتائج بحث المنتجات: ${results.length}');
+      return results;
     } catch (e) {
       AppLogger.error('❌ خطأ في البحث عن المنتجات', e);
       return [];

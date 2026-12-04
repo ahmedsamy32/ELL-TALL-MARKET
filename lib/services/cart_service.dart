@@ -94,6 +94,8 @@ class CartService {
             products (
               id,
               store_id,
+              barcode,
+              warehouse_code,
               name,
               description,
               price,

@@ -3785,16 +3785,29 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
       final orderGroupId = const Uuid().v4();
 
       // تجميع العناصر حسب المتجر
-      Map<String, List<Map<String, dynamic>>> itemsByStore = {};
+      final itemsByStore = <String, List<Map<String, dynamic>>>{};
 
-      for (var item in cartProvider.cartItems) {
+      for (final item in cartProvider.cartItems) {
         final product = item['product'] as Map<String, dynamic>?;
-        final storeId = (item['store_id'] ?? product?['store_id']) as String?;
-        if (storeId == null) {
-          throw Exception('تعذر تحديد المتجر لأحد عناصر السلة');
+        final offerId = product?['id'] as String?;
+        final offerStoreId = product?['store_id'] as String?;
+        final productId = (item['product_id'] as String?) ?? offerId;
+        final storeId = (item['store_id'] as String?) ?? offerStoreId;
+        if (productId == null ||
+            productId.isEmpty ||
+            storeId == null ||
+            storeId.isEmpty ||
+            (offerId != null && offerId != productId) ||
+            (offerStoreId != null && offerStoreId != storeId)) {
+          throw Exception(
+            'تعذر التحقق من التاجر المحدد لأحد منتجات السلة. يرجى تحديث السلة.',
+          );
         }
-        itemsByStore.putIfAbsent(storeId, () => []);
-        itemsByStore[storeId]!.add(item);
+        itemsByStore.putIfAbsent(storeId, () => []).add({
+          ...item,
+          'product_id': productId,
+          'store_id': storeId,
+        });
       }
 
       // إنشاء طلب لكل متجر
@@ -4071,7 +4084,6 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
 
         final orderItemsData = storeItems.map((item) {
           final product = item['product'] as Map<String, dynamic>?;
-          final productId = item['product_id'] ?? product?['id'];
           final productName =
               item['product_name'] ?? product?['name'] ?? 'منتج';
           final productPriceRaw =
@@ -4087,7 +4099,7 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
 
           return {
             'order_id': newOrderId,
-            'product_id': productId,
+            'product_id': item['product_id'],
             'product_name': productName,
             'product_price': productPrice,
             'quantity': quantity,

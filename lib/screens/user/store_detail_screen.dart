@@ -2,7 +2,6 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:ell_tall_market/widgets/rating_star.dart';
-import 'package:ell_tall_market/providers/product_provider.dart';
 import 'package:ell_tall_market/providers/cart_provider.dart';
 import 'package:ell_tall_market/providers/supabase_provider.dart';
 import 'package:ell_tall_market/providers/store_provider.dart';
@@ -24,7 +23,6 @@ import 'package:ell_tall_market/widgets/app_shimmer.dart';
 import 'package:ell_tall_market/utils/cart_helper.dart';
 import 'package:ell_tall_market/services/product_service.dart';
 import 'package:ell_tall_market/services/delivery_company_service.dart';
-import 'package:ell_tall_market/screens/user/product_detail_screen.dart';
 import 'package:ell_tall_market/widgets/safe_network_image.dart';
 
 
@@ -40,6 +38,9 @@ class _StoreDetailScreenState extends State<StoreDetailScreen> {
   String? _coverUrl; // رابط صورة الغلاف من Storage
   bool _coverLookupDone = false;
   bool _isRefreshing = false;
+  List<ProductModel> _storeProducts = const [];
+  bool _isLoadingStoreProducts = true;
+  int _storeProductsRequest = 0;
   StoreModel? _store;
   String? _routeError;
   bool _didLoadStoreArgs = false;
@@ -70,10 +71,6 @@ class _StoreDetailScreenState extends State<StoreDetailScreen> {
     }
 
     final store = args;
-    final productProvider = Provider.of<ProductProvider>(
-      context,
-      listen: false,
-    );
     final storeProvider = Provider.of<StoreProvider>(context, listen: false);
 
     final sectionsFuture = storeProvider.fetchStoreSections(store.id);
@@ -130,13 +127,38 @@ class _StoreDetailScreenState extends State<StoreDetailScreen> {
         storeProvider.updateCategoryMapping(mapping);
       }
 
-      // تحميل المنتجات
-      productProvider.fetchProductsByStore(store.id).catchError((error) {
-        AppLogger.warning('⚠️ فشل تحميل منتجات المتجر ${store.id}: $error');
-      });
+      _loadStoreProducts(store.id);
     });
 
     _prefetchCover(storeProvider, store);
+  }
+
+  Future<void> _loadStoreProducts(String storeId) async {
+    final request = ++_storeProductsRequest;
+    final products = <String, ProductModel>{};
+    try {
+      for (var page = 1; mounted && request == _storeProductsRequest; page++) {
+        final batch = await ProductService.getProductsByStore(
+          storeId,
+          page: page,
+        );
+        if (batch.isEmpty) break;
+        for (final product in batch) {
+          products[product.id] = product;
+        }
+      }
+      if (mounted && request == _storeProductsRequest) {
+        setState(() {
+          _storeProducts = products.values.toList(growable: false);
+        });
+      }
+    } catch (error) {
+      AppLogger.warning('⚠️ فشل تحميل منتجات المتجر $storeId: $error');
+    } finally {
+      if (mounted && request == _storeProductsRequest) {
+        setState(() => _isLoadingStoreProducts = false);
+      }
+    }
   }
 
   Future<void> _prefetchCover(
@@ -1555,6 +1577,7 @@ ${store.phone != null ? '📞 ${store.phone}' : ''}
 
   // عرض تفاصيل القسيمة ومشاركتها
   void _showCouponDetails(CouponModel coupon) {
+    final storeId = _store?.id;
     showModalBottomSheet(
       context: context,
       isScrollControlled: true,
@@ -1717,10 +1740,12 @@ ${store.phone != null ? '📞 ${store.phone}' : ''}
                             child: AppShimmer.box(context, width: double.infinity, height: 60),
                           );
                         }
-                        if (snapshot.hasError || !snapshot.hasData || snapshot.data!.isEmpty) {
+                        final products = snapshot.data
+                            ?.where((product) => product.storeId == storeId)
+                            .toList(growable: false);
+                        if (products == null || products.isEmpty) {
                           return const SizedBox.shrink();
                         }
-                        final products = snapshot.data!;
                         return Column(
                           children: products.map((product) {
                             return Container(
@@ -1733,12 +1758,7 @@ ${store.phone != null ? '📞 ${store.phone}' : ''}
                               child: InkWell(
                                 onTap: () {
                                   Navigator.pop(context); // close sheet
-                                  Navigator.push(
-                                    context,
-                                    MaterialPageRoute(
-                                      builder: (context) => ProductDetailScreen(product: product),
-                                    ),
-                                  );
+                                  _navigateToProductDetail(product);
                                 },
                                 borderRadius: BorderRadius.circular(12),
                                 child: Padding(
@@ -2177,13 +2197,9 @@ ${store.phone != null ? '📞 ${store.phone}' : ''}
       );
     }
 
-    final productProvider = Provider.of<ProductProvider>(context);
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
-
-    final storeProducts = productProvider.products
-        .where((product) => product.storeId == store.id)
-        .toList();
+    final storeProducts = _storeProducts;
 
     return Scaffold(
       backgroundColor: colorScheme.surface,
@@ -2193,10 +2209,6 @@ ${store.phone != null ? '📞 ${store.phone}' : ''}
             if (_isRefreshing) return;
             if (mounted) setState(() => _isRefreshing = true);
             try {
-              final productProvider = Provider.of<ProductProvider>(
-                context,
-                listen: false,
-              );
               final storeProvider = Provider.of<StoreProvider>(
                 context,
                 listen: false,
@@ -2205,7 +2217,7 @@ ${store.phone != null ? '📞 ${store.phone}' : ''}
               // تحديث بيانات هذا المتجر فقط
               // ملاحظة: لا نستدعي fetchStores لأنه يتجاوز فلترة الزون الجغرافي
               final results = await Future.wait([
-                productProvider.fetchProducts(allowedStoreIds: [store.id]),
+                _loadStoreProducts(store.id),
                 storeProvider.fetchStoreSections(store.id),
                 storeProvider.fetchStoreDetailBundle(
                   store.id,
@@ -2450,7 +2462,7 @@ ${store.phone != null ? '📞 ${store.phone}' : ''}
                         SliverPadding(
                           padding: const EdgeInsets.all(16),
                           sliver:
-                              (productProvider.isLoading &&
+                              (_isLoadingStoreProducts &&
                                   storeProducts.isEmpty)
                               ? SliverToBoxAdapter(
                                   child: AppShimmer.wrap(

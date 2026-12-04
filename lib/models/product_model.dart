@@ -760,6 +760,10 @@ class ProductModel with BaseModelMixin {
   final String? sectionId; // UUID REFERENCES store_sections(id)
   final String name; // TEXT NOT NULL
   final String? barcode; // TEXT (الباركود)
+  final String? warehouseCode;
+  final String? storeName;
+  final int availableSellerCount;
+  final DateTime? marketplaceListedAt;
   final String? description; // TEXT
   final double price; // DECIMAL(10,2) NOT NULL
   final double? comparePrice; // DECIMAL(10,2)
@@ -794,6 +798,10 @@ class ProductModel with BaseModelMixin {
     this.sectionId,
     required this.name,
     this.barcode,
+    this.warehouseCode,
+    this.storeName,
+    this.availableSellerCount = 1,
+    this.marketplaceListedAt,
     this.description,
     required this.price,
     this.comparePrice,
@@ -826,6 +834,8 @@ class ProductModel with BaseModelMixin {
       sectionId: map['section_id'] as String?,
       name: map['name'] as String,
       barcode: map['barcode'] as String?,
+      warehouseCode: map['warehouse_code'] as String?,
+      storeName: (map['stores'] as Map?)?['name'] as String?,
       description: map['description'] as String?,
       price: double.parse(map['price'].toString()),
       comparePrice: map['compare_price'] != null
@@ -858,7 +868,7 @@ class ProductModel with BaseModelMixin {
         } catch (_) {}
         return null;
       })(),
-      inStock: map['in_stock'] as bool? ?? true,
+      inStock: !map.containsKey('in_stock') || map['in_stock'] == true,
       stockQuantity: map['stock_quantity'] as int? ?? 0,
       isActive: map['is_active'] as bool? ?? true,
       rating: map['rating'] != null
@@ -987,6 +997,8 @@ class ProductModel with BaseModelMixin {
   ProductModel copyWith({
     String? id,
     String? storeId,
+    int? availableSellerCount,
+    DateTime? marketplaceListedAt,
     String? categoryId,
     String? sectionId,
     String? name,
@@ -1016,6 +1028,11 @@ class ProductModel with BaseModelMixin {
     return ProductModel(
       id: id ?? this.id,
       storeId: storeId ?? this.storeId,
+      barcode: barcode,
+      warehouseCode: warehouseCode,
+      storeName: storeName,
+      availableSellerCount: availableSellerCount ?? this.availableSellerCount,
+      marketplaceListedAt: marketplaceListedAt ?? this.marketplaceListedAt,
       categoryId: categoryId ?? this.categoryId,
       sectionId: sectionId ?? this.sectionId,
       name: name ?? this.name,

@@ -347,7 +347,10 @@ class HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
       // تحميل الأقسام والمنتجات المتاحة في هذه المتاجر فقط
       await Future.wait([
         categoryProvider.fetchCategories(),
-        productProvider.fetchProducts(allowedStoreIds: allowedStoreIds),
+        productProvider.fetchProducts(
+          allowedStoreIds: allowedStoreIds,
+          marketplace: true,
+        ),
       ]);
 
       await categoryProvider.applyAvailabilityScope(
@@ -385,10 +388,6 @@ class HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
   }
 
   Future<void> _refreshData() async {
-    final productProvider = Provider.of<ProductProvider>(
-      context,
-      listen: false,
-    );
     final categoryProvider = Provider.of<CategoryProvider>(
       context,
       listen: false,
@@ -405,13 +404,8 @@ class HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
     // تحديث المتاجر القريبة أولاً (لتحديد نطاق المتاجر)
     await _loadNearbyStores();
 
-    final allowedStoreIds = storeProvider.nearbyStores
-        .map((s) => s.id)
-        .toList(growable: false);
-
     // تحديث باقي البيانات
     await Future.wait([
-      productProvider.fetchProducts(allowedStoreIds: allowedStoreIds),
       categoryProvider.fetchCategories(),
       bannerProvider.fetchActiveBanners(),
     ]);
@@ -630,7 +624,7 @@ class HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
             final isInitialLoading =
                 hasLocation &&
                 (storeProvider.isLoading ||
-                    productProvider.isLoading ||
+                    productProvider.isMarketplaceLoading ||
                     categoryProvider.isLoading ||
                     _isLoadingDeals);
 
@@ -1520,7 +1514,7 @@ class HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
       builder: (context, productProvider, child) {
         final colorScheme = Theme.of(context).colorScheme;
 
-        if (productProvider.isLoading) {
+        if (productProvider.isMarketplaceLoading) {
           return Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
@@ -1570,11 +1564,11 @@ class HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
           );
         }
 
-        final newProducts = productProvider.products
+        final now = DateTime.now();
+        final newProducts = productProvider.marketplaceProducts
             .where((product) {
-              final now = DateTime.now();
-              final difference = now.difference(product.createdAt);
-              return difference.inDays <= 7; // Products added in last 7 days
+              final listedAt = product.marketplaceListedAt ?? product.createdAt;
+              return now.difference(listedAt).inDays <= 7;
             })
             .take(10)
             .toList();
@@ -2572,7 +2566,7 @@ class HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
       builder: (context, productProvider, child) {
         final colorScheme = Theme.of(context).colorScheme;
 
-        if (productProvider.isLoading) {
+        if (productProvider.isMarketplaceLoading) {
           return Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
@@ -2622,13 +2616,9 @@ class HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
           );
         }
 
-        // Get products for best sellers (sorted by newest as rating doesn't exist)
-        final featuredProducts = productProvider.products.toList();
-        if (featuredProducts.isNotEmpty) {
-          featuredProducts.sort((a, b) => b.createdAt.compareTo(a.createdAt));
-        }
-
-        final displayProducts = featuredProducts.take(6).toList();
+        final displayProducts = productProvider.marketplaceProducts
+            .take(6)
+            .toList();
 
         if (displayProducts.isEmpty) {
           return const SizedBox.shrink();

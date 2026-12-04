@@ -2,11 +2,28 @@ import 'package:flutter/foundation.dart';
 import '../core/logger.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:ell_tall_market/models/product_model.dart';
+import 'package:ell_tall_market/services/product_service.dart';
+
+class _MarketplaceCatalogState {
+  List<ProductModel> products = [];
+  bool isLoading = false;
+  String? error;
+  int request = 0;
+
+  void clear() {
+    request++;
+    products = [];
+    isLoading = false;
+    error = null;
+  }
+}
 
 /// ProductProvider - إدارة المنتجات مع Supabase
 /// يتبع التوثيق الرسمي لـ Supabase
 class ProductProvider with ChangeNotifier {
   final _supabase = Supabase.instance.client;
+  final _marketplace = _MarketplaceCatalogState();
+  final _marketplaceCategory = _MarketplaceCatalogState();
 
   // الحالة الداخلية
   List<ProductModel> _products = [];
@@ -23,6 +40,13 @@ class ProductProvider with ChangeNotifier {
   List<ProductModel> get products =>
       _isFiltered ? _filteredProducts : _products;
   List<ProductModel> get featuredProducts => _featuredProducts;
+  List<ProductModel> get marketplaceProducts => _marketplace.products;
+  List<ProductModel> get marketplaceCategoryProducts =>
+      _marketplaceCategory.products;
+  bool get isMarketplaceLoading => _marketplace.isLoading;
+  bool get isMarketplaceCategoryLoading => _marketplaceCategory.isLoading;
+  String? get marketplaceError => _marketplace.error;
+  String? get marketplaceCategoryError => _marketplaceCategory.error;
   bool get isLoading => _isLoading;
   String? get error => _error;
   bool get hasMore => _hasMore;
@@ -192,7 +216,13 @@ class ProductProvider with ChangeNotifier {
   }
 
   /// جلب جميع المنتجات
-  Future<void> fetchProducts({List<String>? allowedStoreIds}) async {
+  Future<void> fetchProducts({
+    List<String>? allowedStoreIds,
+    bool marketplace = false,
+  }) async {
+    if (marketplace) {
+      return _fetchMarketplace(_marketplace, allowedStoreIds: allowedStoreIds);
+    }
     _setLoading(true);
     _setError(null);
 
@@ -419,48 +449,39 @@ class ProductProvider with ChangeNotifier {
     }
   }
 
-  /// فلترة المنتجات حسب الفئة
   Future<void> filterByCategory(
     String categoryId, {
     List<String>? allowedStoreIds,
+  }) => _fetchMarketplace(
+    _marketplaceCategory,
+    allowedStoreIds: allowedStoreIds,
+    categoryId: categoryId,
+  );
+
+  Future<void> _fetchMarketplace(
+    _MarketplaceCatalogState state, {
+    List<String>? allowedStoreIds,
+    String? categoryId,
   }) async {
-    _setLoading(true);
+    state.clear();
+    final request = state.request;
+    state.isLoading = true;
+    notifyListeners();
 
     try {
-      _filteredProducts = [];
-      _isFiltered = true;
-      notifyListeners();
-
-      if (allowedStoreIds != null && allowedStoreIds.isEmpty) {
-        _filteredProducts = [];
-        AppLogger.info('📂 نطاق متاجر فارغ - منتجات الفئة 0');
-        return;
-      }
-
-      var query = _supabase
-          .from('products')
-          .select()
-          .eq('is_active', true)
-          .eq('category_id', categoryId);
-
-      if (allowedStoreIds != null) {
-        query = query.inFilter('store_id', allowedStoreIds);
-      }
-
-      final response = await query.order('created_at', ascending: false);
-
-      _filteredProducts = (response as List)
-          .map((data) => ProductModel.fromMap(data))
-          .toList();
-
-      AppLogger.info(
-        '📂 منتجات الفئة "$categoryId": ${_filteredProducts.length} منتج',
+      final products = await ProductService.getMarketplaceCatalog(
+        allowedStoreIds: allowedStoreIds,
+        categoryId: categoryId,
       );
-    } catch (e) {
-      AppLogger.error('❌ خطأ في فلترة الفئة', e);
-      _setError(e.toString());
+      if (request == state.request) state.products = products;
+    } catch (error) {
+      AppLogger.error('❌ خطأ في جلب عروض السوق', error);
+      if (request == state.request) state.error = error.toString();
     } finally {
-      _setLoading(false);
+      if (request == state.request) {
+        state.isLoading = false;
+        notifyListeners();
+      }
     }
   }
 
@@ -650,6 +671,8 @@ class ProductProvider with ChangeNotifier {
 
   /// مسح كل المنتجات (للاستخدام عند تغيير المستخدم)
   void clearProducts({bool resetCount = true}) {
+    _marketplace.clear();
+    _marketplaceCategory.clear();
     _products = [];
     _filteredProducts = [];
     _featuredProducts = [];
@@ -666,8 +689,16 @@ class ProductProvider with ChangeNotifier {
   }
 
   /// إعادة تحميل البيانات
-  Future<void> refresh({List<String>? allowedStoreIds}) async {
-    await fetchProducts(allowedStoreIds: allowedStoreIds);
-    await fetchFeaturedProducts(allowedStoreIds: allowedStoreIds);
+  Future<void> refresh({
+    List<String>? allowedStoreIds,
+    bool marketplace = false,
+  }) async {
+    await fetchProducts(
+      allowedStoreIds: allowedStoreIds,
+      marketplace: marketplace,
+    );
+    if (!marketplace) {
+      await fetchFeaturedProducts(allowedStoreIds: allowedStoreIds);
+    }
   }
 }

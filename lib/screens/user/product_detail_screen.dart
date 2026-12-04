@@ -40,8 +40,15 @@ class _ProductDetailScreenState extends State<ProductDetailScreen> {
   // ===========================================================================
   // 1. State & Logic
   // ===========================================================================
+  late ProductModel _product;
+  List<ProductModel> _sellerOffers = const [];
+  bool _isLoadingOffers = false;
+  bool _offersLoadFailed = false;
+  int _offerRevision = 0;
+  late Future<List<ProductModel>> _relatedProducts;
+
   int _quantity = 1;
-  final PageController _pageController = PageController();
+  final PageController _pageController = PageController(keepPage: false);
   int _currentPage = 0;
   List<String> _allProductImages = [];
   bool _isLoadingImages = true;
@@ -66,10 +73,10 @@ class _ProductDetailScreenState extends State<ProductDetailScreen> {
 
   /// البحث عن المتغير المحدد
   ProductVariant? _getSelectedVariant() {
-    if (widget.product.variants == null || widget.product.variants!.isEmpty) {
+    if (_product.variants == null || _product.variants!.isEmpty) {
       return null;
     }
-    for (final variant in widget.product.variants!) {
+    for (final variant in _product.variants!) {
       if (!variant.isActive) continue;
       bool matches = true;
       if (variant.selectedOptions.length != _variantGroups.length) {
@@ -94,7 +101,7 @@ class _ProductDetailScreenState extends State<ProductDetailScreen> {
     if (selectedVariant != null && selectedVariant.price != null) {
       return selectedVariant.price!;
     }
-    return widget.product.price;
+    return _product.price;
   }
 
   /// السعر الإجمالي (سعر المنتج + الإضافات)
@@ -118,70 +125,126 @@ class _ProductDetailScreenState extends State<ProductDetailScreen> {
   @override
   void initState() {
     super.initState();
-    _loadAllProductImages();
-
-    // إذا كانت البيانات موجودة في الموديل، استخدمها مباشرة
-    if (widget.product.variantGroups != null &&
-        widget.product.variantGroups!.isNotEmpty) {
-      _variantGroups = widget.product.variantGroups!;
-      // اختر تلقائياً المجموعات التي تحتوي على خيار واحد فقط
-      for (final group in _variantGroups) {
-        if (group.options.length == 1) {
-          _selectedOptions[group.name] = group.options.first.value;
-        }
-      }
-      _isLoadingVariants = false;
-    } else {
-      // إذا لم تكن موجودة (مثلاً تم فتح الصفحة من رابط خارجي)، حاول تحميلها
-      _loadVariants();
+    _product = widget.product;
+    _loadSelectedOfferDetails();
+    if (_product.barcode?.trim().isNotEmpty == true ||
+        _product.warehouseCode?.trim().isNotEmpty == true) {
+      _loadSellerOffers();
     }
+  }
+
+  @override
+  void dispose() {
+    _pageController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _loadSellerOffers() async {
+    setState(() {
+      _isLoadingOffers = true;
+      _offersLoadFailed = false;
+    });
+    try {
+      final offers = await ProductService.getMarketplaceOffers(widget.product);
+      if (!mounted) return;
+
+      final initialOffer = offers.first;
+      setState(() {
+        _sellerOffers = offers;
+        _isLoadingOffers = false;
+      });
+      if (!identical(_product, initialOffer)) {
+        _activateOffer(initialOffer);
+      }
+    } catch (error, stackTrace) {
+      AppLogger.error('Error loading product offers', error, stackTrace);
+      if (!mounted) return;
+      setState(() {
+        _isLoadingOffers = false;
+        _offersLoadFailed = true;
+      });
+    }
+  }
+
+  void _activateOffer(ProductModel offer) {
+    setState(() {
+      _product = offer;
+      _offerRevision++;
+      _quantity = 1;
+      _currentPage = 0;
+      _allProductImages = const [];
+      _isLoadingImages = true;
+      _selectedOptions.clear();
+      _selectedAddons.clear();
+      _variantGroups = const [];
+      _isLoadingVariants = true;
+      _showVariantValidationError = false;
+      _variantErrorMessage = null;
+      _applicableCoupons = const [];
+      _isLoadingCoupons = true;
+      _store = null;
+      _isLoadingStore = true;
+      _reviews = const [];
+      _isLoadingReviews = true;
+      _realRating = 0.0;
+      _realReviewCount = 0;
+      _ratingDistribution = const {};
+    });
+    if (_pageController.hasClients) _pageController.jumpToPage(0);
+    _loadSelectedOfferDetails();
+  }
+
+  void _loadSelectedOfferDetails() {
+    _relatedProducts = ProductService.getRelatedProducts(
+      productId: _product.id,
+      categoryId: _product.categoryId,
+      storeId: _product.storeId,
+      limit: 4,
+    );
+    _loadAllProductImages();
+    _loadVariants();
     _loadStoreInfo();
     _loadReviews();
     _loadApplicableCoupons();
   }
 
+  bool _isCurrentOffer(int revision) => mounted && revision == _offerRevision;
+
   // ===========================================================================
 
   Future<void> _loadAllProductImages() async {
+    final revision = _offerRevision;
     try {
-      // استخدم ProductService لتحميل جميع الصور من Storage
-      final images = await _fetchProductImagesFromStorage();
+      final images = await _fetchProductImagesFromStorage(_product);
+      if (!_isCurrentOffer(revision)) return;
       final effectiveImages = images.isNotEmpty ? images : _productImages;
 
       final shouldResetPage = _currentPage >= effectiveImages.length;
 
-      if (mounted) {
-        setState(() {
-          _allProductImages = effectiveImages;
-          if (shouldResetPage) _currentPage = 0;
-          _isLoadingImages = false;
-        });
+      setState(() {
+        _allProductImages = effectiveImages;
+        if (shouldResetPage) _currentPage = 0;
+        _isLoadingImages = false;
+      });
 
-        WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (!mounted) return;
-          _precacheFirstImages(_allProductImages);
-        });
-
-        if (shouldResetPage) {
-          WidgetsBinding.instance.addPostFrameCallback((_) {
-            if (!mounted) return;
-            if (_pageController.hasClients) {
-              _pageController.jumpToPage(0);
-            }
-          });
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!_isCurrentOffer(revision)) return;
+        _precacheFirstImages(effectiveImages);
+        if (shouldResetPage && _pageController.hasClients) {
+          _pageController.jumpToPage(0);
         }
-      }
+      });
     } catch (e) {
       AppLogger.warning('⚠️ فشل تحميل صور المنتج: $e');
       // في حالة الفشل، استخدم الصور من الموديل
-      if (mounted) {
+      if (_isCurrentOffer(revision)) {
         setState(() {
           _allProductImages = _productImages;
           _isLoadingImages = false;
         });
 
         WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (!mounted) return;
+          if (!_isCurrentOffer(revision)) return;
           _precacheFirstImages(_allProductImages);
         });
       }
@@ -201,8 +264,10 @@ class _ProductDetailScreenState extends State<ProductDetailScreen> {
     }
   }
 
-  Future<List<String>> _fetchProductImagesFromStorage() async {
-    final primaryImageUrl = widget.product.imageUrl;
+  Future<List<String>> _fetchProductImagesFromStorage(
+    ProductModel product,
+  ) async {
+    final primaryImageUrl = product.imageUrl;
     final primaryFileName =
         (primaryImageUrl != null && primaryImageUrl.isNotEmpty)
         ? primaryImageUrl.split('/').last
@@ -217,7 +282,7 @@ class _ProductDetailScreenState extends State<ProductDetailScreen> {
     }
 
     addUrl(primaryImageUrl);
-    for (final url in widget.product.imageUrls ?? const <String>[]) {
+    for (final url in product.imageUrls ?? const <String>[]) {
       addUrl(url);
     }
 
@@ -233,7 +298,7 @@ class _ProductDetailScreenState extends State<ProductDetailScreen> {
       final bucket = supabase.storage.from('products');
 
       final result = await bucket.list(
-        path: '${widget.product.storeId}/${widget.product.id}',
+        path: '${product.storeId}/${product.id}',
       );
 
       if (result.isNotEmpty) {
@@ -243,7 +308,7 @@ class _ProductDetailScreenState extends State<ProductDetailScreen> {
           }
           addUrl(
             bucket.getPublicUrl(
-              '${widget.product.storeId}/${widget.product.id}/${file.name}',
+              '${product.storeId}/${product.id}/${file.name}',
             ),
           );
         }
@@ -262,37 +327,22 @@ class _ProductDetailScreenState extends State<ProductDetailScreen> {
   }
 
   List<String> get _productImages {
-    if (widget.product.imageUrls != null &&
-        widget.product.imageUrls!.isNotEmpty) {
-      return widget.product.imageUrls!;
-    } else if (widget.product.imageUrl != null) {
-      return [widget.product.imageUrl!];
+    if (_product.imageUrls?.isNotEmpty == true) {
+      return _product.imageUrls!;
+    } else if (_product.imageUrl != null) {
+      return [_product.imageUrl!];
     }
     return [];
   }
 
   Future<void> _loadVariants() async {
-    // إذا كانت البيانات موجودة في الموديل، لا داعي للتحميل مرة أخرى
-    if (widget.product.variantGroups != null) {
-      if (mounted) {
-        setState(() {
-          _variantGroups = widget.product.variantGroups!;
-          for (final group in _variantGroups) {
-            if (group.options.length == 1) {
-              _selectedOptions[group.name] = group.options.first.value;
-            }
-          }
-          _isLoadingVariants = false;
-        });
-      }
-      return;
-    }
-
+    final revision = _offerRevision;
+    final product = _product;
     try {
-      final groups = await ProductService.getProductVariantGroups(
-        widget.product.id,
-      );
-      if (mounted) {
+      final groups =
+          product.variantGroups ??
+          await ProductService.getProductVariantGroups(product.id);
+      if (_isCurrentOffer(revision)) {
         setState(() {
           _variantGroups = groups;
           // تهيئة الاختيارات الافتراضية بأول خيار من كل مجموعة
@@ -306,16 +356,17 @@ class _ProductDetailScreenState extends State<ProductDetailScreen> {
       }
     } catch (e, stackTrace) {
       AppLogger.error('Error loading variants', e, stackTrace);
-      if (mounted) {
+      if (_isCurrentOffer(revision)) {
         setState(() => _isLoadingVariants = false);
       }
     }
   }
 
   Future<void> _loadStoreInfo() async {
+    final revision = _offerRevision;
     try {
-      final store = await StoreService.getStoreById(widget.product.storeId);
-      if (mounted) {
+      final store = await StoreService.getStoreById(_product.storeId);
+      if (_isCurrentOffer(revision)) {
         setState(() {
           _store = store;
           _isLoadingStore = false;
@@ -323,17 +374,18 @@ class _ProductDetailScreenState extends State<ProductDetailScreen> {
       }
     } catch (e) {
       AppLogger.warning('⚠️ فشل تحميل معلومات المتجر: $e');
-      if (mounted) {
+      if (_isCurrentOffer(revision)) {
         setState(() => _isLoadingStore = false);
       }
     }
   }
 
   Future<void> _loadReviews() async {
+    final revision = _offerRevision;
     try {
       final ratingService = RatingService(Supabase.instance.client);
       final reviews = await ratingService.getProductReviews(
-        widget.product.id,
+        _product.id,
         limit: 50,
       );
 
@@ -349,7 +401,7 @@ class _ProductDetailScreenState extends State<ProductDetailScreen> {
         }
       }
 
-      if (mounted) {
+      if (_isCurrentOffer(revision)) {
         setState(() {
           _reviews = reviews;
           _realRating = avgRating;
@@ -360,23 +412,25 @@ class _ProductDetailScreenState extends State<ProductDetailScreen> {
       }
     } catch (e) {
       AppLogger.warning('⚠️ فشل تحميل تقييمات المنتج: $e');
-      if (mounted) {
+      if (_isCurrentOffer(revision)) {
         setState(() => _isLoadingReviews = false);
       }
     }
   }
 
   Future<void> _loadApplicableCoupons() async {
+    final revision = _offerRevision;
+    final product = _product;
     try {
-      final coupons = await CouponService.fetchCouponsByStore(widget.product.storeId);
+      final coupons = await CouponService.fetchCouponsByStore(product.storeId);
       final productCoupons = coupons.where((coupon) {
         if (!coupon.isActive || !coupon.canBeUsed) return false;
         if (coupon.couponType == CouponType.productSpecific) {
-          return coupon.productIds.contains(widget.product.id);
+          return coupon.productIds.contains(product.id);
         }
         return coupon.couponType == CouponType.percentage || coupon.couponType == CouponType.fixedAmount;
       }).toList();
-      if (mounted) {
+      if (_isCurrentOffer(revision)) {
         setState(() {
           _applicableCoupons = productCoupons;
           _isLoadingCoupons = false;
@@ -384,7 +438,7 @@ class _ProductDetailScreenState extends State<ProductDetailScreen> {
       }
     } catch (e) {
       AppLogger.warning('⚠️ فشل تحميل الكوبونات المتاحة للمنتج: $e');
-      if (mounted) {
+      if (_isCurrentOffer(revision)) {
         setState(() => _isLoadingCoupons = false);
       }
     }
@@ -407,8 +461,8 @@ class _ProductDetailScreenState extends State<ProductDetailScreen> {
   }
 
   String _buildShareText() {
-    final name = widget.product.name;
-    final price = widget.product.priceFormatted;
+    final name = _product.name;
+    final price = _product.priceFormatted;
     return '$name\n$price';
   }
 
@@ -439,7 +493,7 @@ class _ProductDetailScreenState extends State<ProductDetailScreen> {
       await SharePlus.instance.share(
         ShareParams(
           text: shareText,
-          subject: widget.product.name,
+          subject: _product.name,
           sharePositionOrigin: origin,
         ),
       );
@@ -464,9 +518,9 @@ class _ProductDetailScreenState extends State<ProductDetailScreen> {
     }
 
     final favoritesProvider = context.read<FavoritesProvider>();
-    final wasFavorite = favoritesProvider.isFavoriteProduct(widget.product.id);
+    final wasFavorite = favoritesProvider.isFavoriteProduct(_product.id);
 
-    final ok = await favoritesProvider.toggleFavoriteProduct(widget.product);
+    final ok = await favoritesProvider.toggleFavoriteProduct(_product);
     if (!mounted) return;
 
     if (ok) {
@@ -490,7 +544,7 @@ class _ProductDetailScreenState extends State<ProductDetailScreen> {
     }
   }
 
-  void _showAddedToCartBottomSheet() {
+  void _showAddedToCartBottomSheet(ProductModel product) {
     _addToCartSheetContext = null;
     final sheetFuture = showModalBottomSheet(
       context: context,
@@ -523,9 +577,9 @@ class _ProductDetailScreenState extends State<ProductDetailScreen> {
                           ),
                           child: ClipRRect(
                             borderRadius: BorderRadius.circular(12),
-                            child: widget.product.imageUrl != null && widget.product.imageUrl!.isNotEmpty
+                            child: product.imageUrl != null && product.imageUrl!.isNotEmpty
                                 ? SafeNetworkImage(
-                                    imageUrl: widget.product.imageUrl!,
+                                    imageUrl: product.imageUrl!,
                                     fit: BoxFit.cover,
                                     errorWidget: const Icon(Icons.image, size: 40),
                                   )
@@ -567,7 +621,7 @@ class _ProductDetailScreenState extends State<ProductDetailScreen> {
                           ),
                           const SizedBox(height: 8),
                           Text(
-                            widget.product.name,
+                            product.name,
                             style: TextStyle(
                               fontSize: 14,
                               color: Colors.grey[700],
@@ -955,12 +1009,7 @@ class _ProductDetailScreenState extends State<ProductDetailScreen> {
 
   Widget _buildRelatedProductsSection() {
     return FutureBuilder<List<ProductModel>>(
-      future: ProductService.getRelatedProducts(
-        productId: widget.product.id,
-        categoryId: widget.product.categoryId,
-        storeId: widget.product.storeId,
-        limit: 4,
-      ),
+      future: _relatedProducts,
       builder: (context, snapshot) {
         if (snapshot.connectionState != ConnectionState.done ||
             snapshot.data == null ||
@@ -1064,11 +1113,11 @@ class _ProductDetailScreenState extends State<ProductDetailScreen> {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final hasDiscount =
-        widget.product.comparePrice != null &&
-        widget.product.comparePrice! > widget.product.price;
+        _product.comparePrice != null &&
+        _product.comparePrice! > _product.price;
     final discountPercentage = hasDiscount
-        ? ((widget.product.comparePrice! - widget.product.price) /
-                  widget.product.comparePrice! *
+        ? ((_product.comparePrice! - _product.price) /
+                  _product.comparePrice! *
                   100)
               .round()
         : 0;
@@ -1118,7 +1167,7 @@ class _ProductDetailScreenState extends State<ProductDetailScreen> {
                           Consumer<FavoritesProvider>(
                             builder: (context, favoritesProvider, _) {
                               final isFavorite = favoritesProvider
-                                  .isFavoriteProduct(widget.product.id);
+                                  .isFavoriteProduct(_product.id);
                               return _buildGlassButton(
                                 icon: isFavorite
                                     ? Icons.favorite
@@ -1214,7 +1263,7 @@ class _ProductDetailScreenState extends State<ProductDetailScreen> {
                     child: Consumer<FavoritesProvider>(
                       builder: (context, favoritesProvider, _) {
                         final isFavorite = favoritesProvider.isFavoriteProduct(
-                          widget.product.id,
+                          _product.id,
                         );
                         return _buildGlassButton(
                           icon: isFavorite
@@ -1486,7 +1535,7 @@ class _ProductDetailScreenState extends State<ProductDetailScreen> {
             children: [
               Expanded(
                 child: Text(
-                  widget.product.name,
+                  _product.name,
                   style: theme.textTheme.headlineSmall?.copyWith(
                     fontWeight: FontWeight.bold,
                     height: 1.2,
@@ -1507,7 +1556,7 @@ class _ProductDetailScreenState extends State<ProductDetailScreen> {
           ),
           const SizedBox(height: 8),
           Text(
-            widget.product.description ?? 'لا يوجد وصف متاح',
+            _product.description ?? 'لا يوجد وصف متاح',
             style: theme.textTheme.bodyMedium?.copyWith(
               color: theme.colorScheme.onSurfaceVariant,
               height: 1.6,
@@ -1541,9 +1590,9 @@ class _ProductDetailScreenState extends State<ProductDetailScreen> {
             crossAxisAlignment: CrossAxisAlignment.end,
             children: [
               Text(
-                (_addonsTotal > 0 || _baseProductPrice != widget.product.price)
+                (_addonsTotal > 0 || _baseProductPrice != _product.price)
                     ? Helpers.formatCurrency(_totalPrice, currencyCode: 'EGP')
-                    : widget.product.priceFormatted,
+                    : _product.priceFormatted,
                 style: theme.textTheme.headlineMedium?.copyWith(
                   fontWeight: FontWeight.w900,
                   color: theme.colorScheme.primary,
@@ -1565,7 +1614,7 @@ class _ProductDetailScreenState extends State<ProductDetailScreen> {
               if (hasDiscount && _addonsTotal == 0) ...[
                 const SizedBox(width: 12),
                 Text(
-                  '${widget.product.comparePrice!.toStringAsFixed(0)} ج.م',
+                  '${_product.comparePrice!.toStringAsFixed(0)} ج.م',
                   style: theme.textTheme.titleMedium?.copyWith(
                     color: theme.hintColor,
                     decoration: TextDecoration.lineThrough,
@@ -1593,15 +1642,69 @@ class _ProductDetailScreenState extends State<ProductDetailScreen> {
               ],
             ],
           ),
+          _buildSellerOffers(),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildSellerOffers() {
+    if (_isLoadingOffers) {
+      return const Padding(
+        padding: EdgeInsets.only(top: 16),
+        child: LinearProgressIndicator(),
+      );
+    }
+    if (_offersLoadFailed) {
+      return TextButton(
+        onPressed: _loadSellerOffers,
+        child: const Text('تعذّر تحميل عروض التجار. إعادة المحاولة'),
+      );
+    }
+    if (_sellerOffers.map((offer) => offer.storeId).toSet().length < 2) {
+      return const SizedBox.shrink();
+    }
+
+    final theme = Theme.of(context);
+    return Padding(
+      padding: const EdgeInsets.only(top: 20),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text('التاجر / البائع', style: theme.textTheme.titleMedium),
+          RadioGroup<String>(
+            groupValue: _product.id,
+            onChanged: (id) {
+              if (id == null || id == _product.id) return;
+              final offer = _sellerOffers.firstWhere((offer) => offer.id == id);
+              if (offer.isAvailable) _activateOffer(offer);
+            },
+            child: Column(
+              children: [
+                for (final offer in _sellerOffers)
+                  RadioListTile<String>(
+                    value: offer.id,
+                    enabled: offer.isAvailable,
+                    selected: offer.id == _product.id,
+                    contentPadding: EdgeInsets.zero,
+                    title: Text(offer.storeName ?? 'متجر غير معروف'),
+                    subtitle: Text(
+                      '${offer.priceFormatted} • '
+                      '${offer.isAvailable ? 'متوفر' : 'نفد المخزون'}',
+                    ),
+                  ),
+              ],
+            ),
+          ),
         ],
       ),
     );
   }
 
   Widget _buildRatingBadge() {
-    final rating = _isLoadingReviews ? widget.product.rating : _realRating;
+    final rating = _isLoadingReviews ? _product.rating : _realRating;
     final count = _isLoadingReviews
-        ? widget.product.reviewCount
+        ? _product.reviewCount
         : _realReviewCount;
 
     return Container(
@@ -1729,7 +1832,7 @@ class _ProductDetailScreenState extends State<ProductDetailScreen> {
     }
 
     final theme = Theme.of(context);
-    final storeName = _store?.name ?? 'متجر غير معروف';
+    final storeName = _store?.name ?? _product.storeName ?? 'متجر غير معروف';
     final storeRating = _store?.rating.toString() ?? '0.0';
 
     return GestureDetector(
@@ -1794,6 +1897,13 @@ class _ProductDetailScreenState extends State<ProductDetailScreen> {
                         color: theme.colorScheme.onSurfaceVariant,
                       ),
                     ),
+                    if (_store?.deliveryMode == 'app')
+                      Text(
+                        'FBS • توصيل سوق التل',
+                        style: theme.textTheme.labelSmall?.copyWith(
+                          color: theme.colorScheme.primary,
+                        ),
+                      ),
                   ],
                 ),
               ),
@@ -2183,7 +2293,7 @@ class _ProductDetailScreenState extends State<ProductDetailScreen> {
   }
 
   Widget _buildAddonsSection() {
-    final addons = widget.product.addons;
+    final addons = _product.addons;
     if (addons == null || addons.isEmpty) return const SizedBox.shrink();
 
     final theme = Theme.of(context);
@@ -2297,12 +2407,10 @@ class _ProductDetailScreenState extends State<ProductDetailScreen> {
 
   Widget _buildBottomBar() {
     final theme = Theme.of(context);
-    final isOutOfStock =
-        !widget.product.inStock || widget.product.stockQuantity <= 0;
-    final isLowStock =
-        widget.product.inStock &&
-        widget.product.stockQuantity > 0 &&
-        widget.product.stockQuantity < 10;
+    final isOutOfStock = !_product.isAvailable;
+    final isLowStock = _product.isAvailable && _product.stockQuantity < 10;
+    final canAddToCart =
+        !_isLoadingOffers && !_isLoadingVariants && !isOutOfStock;
 
     return Container(
       decoration: BoxDecoration(
@@ -2325,7 +2433,7 @@ class _ProductDetailScreenState extends State<ProductDetailScreen> {
         mainAxisSize: MainAxisSize.min,
         children: [
           // عرض حالة المخزون
-          if (isOutOfStock)
+          if (!_isLoadingOffers && isOutOfStock)
             Container(
               width: double.infinity,
               padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
@@ -2351,7 +2459,7 @@ class _ProductDetailScreenState extends State<ProductDetailScreen> {
                 ],
               ),
             )
-          else if (isLowStock)
+          else if (!_isLoadingOffers && isLowStock)
             Container(
               width: double.infinity,
               padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
@@ -2371,7 +2479,7 @@ class _ProductDetailScreenState extends State<ProductDetailScreen> {
                   ),
                   const SizedBox(width: 8),
                   Text(
-                    'آخر ${widget.product.stockQuantity} قطع متاحة',
+                    'آخر ${_product.stockQuantity} قطع متاحة',
                     style: TextStyle(
                       color: Colors.orange[800],
                       fontWeight: FontWeight.bold,
@@ -2387,13 +2495,13 @@ class _ProductDetailScreenState extends State<ProductDetailScreen> {
           ],
           Row(
             children: [
-              if (!isOutOfStock) _buildSelector(),
-              if (!isOutOfStock) const SizedBox(width: 16),
+              if (canAddToCart) _buildSelector(),
+              if (canAddToCart) const SizedBox(width: 16),
               Expanded(
                 child: Hero(
                   tag: 'add_to_cart_${widget.product.id}',
                   child: ElevatedButton(
-                    onPressed: isOutOfStock ? null : _handleAddToCart,
+                    onPressed: canAddToCart ? _handleAddToCart : null,
                     style: ElevatedButton.styleFrom(
                       backgroundColor: isOutOfStock
                           ? Colors.grey[400]
@@ -2406,7 +2514,11 @@ class _ProductDetailScreenState extends State<ProductDetailScreen> {
                       elevation: 0,
                     ),
                     child: Text(
-                      isOutOfStock ? 'غير متوفر' : 'أضف للعربة',
+                      _isLoadingOffers
+                          ? 'جاري تحميل عروض التجار'
+                          : isOutOfStock
+                          ? 'غير متوفر'
+                          : 'أضف للعربة',
                       style: TextStyle(
                         fontSize: 16,
                         fontWeight: FontWeight.bold,
@@ -2446,7 +2558,7 @@ class _ProductDetailScreenState extends State<ProductDetailScreen> {
             ),
           ),
           _buildSelectorBtn(Icons.add, () {
-            if (_quantity < widget.product.stockQuantity) {
+            if (_quantity < _product.stockQuantity) {
               setState(() => _quantity++);
             }
           }),
@@ -2467,6 +2579,8 @@ class _ProductDetailScreenState extends State<ProductDetailScreen> {
   }
 
   Future<void> _handleAddToCart() async {
+    if (_isLoadingOffers || _isLoadingVariants || !_product.isAvailable) return;
+    final product = _product;
     final authProvider = Provider.of<SupabaseProvider>(context, listen: false);
     if (!authProvider.isLoggedIn) {
       ScaffoldMessenger.of(
@@ -2493,7 +2607,7 @@ class _ProductDetailScreenState extends State<ProductDetailScreen> {
     final messenger = ScaffoldMessenger.of(context);
     try {
       final cartProvider = Provider.of<CartProvider>(context, listen: false);
-      _showAddedToCartBottomSheet();
+      _showAddedToCartBottomSheet(product);
 
       // تجهيز الخيارات مع الإضافات المختارة
       final Map<String, dynamic> cartOptions = Map<String, dynamic>.from(
@@ -2504,7 +2618,7 @@ class _ProductDetailScreenState extends State<ProductDetailScreen> {
       }
 
       final success = await cartProvider.addToCart(
-        productId: widget.product.id,
+        productId: product.id,
         quantity: _quantity,
         selectedOptions: cartOptions,
       );
@@ -2547,10 +2661,10 @@ class _ProductDetailScreenState extends State<ProductDetailScreen> {
   }
 
   Map<String, dynamic> _getFilteredSpecifications() {
-    if (widget.product.customFields == null) return {};
+    if (_product.customFields == null) return {};
 
     final filtered = <String, dynamic>{};
-    for (final entry in widget.product.customFields!.entries) {
+    for (final entry in _product.customFields!.entries) {
       final keyLower = entry.key.toLowerCase().trim();
       final val = entry.value;
       if (val == null) continue;

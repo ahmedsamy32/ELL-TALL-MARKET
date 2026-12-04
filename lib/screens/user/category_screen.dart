@@ -86,7 +86,10 @@ class _CategoryScreenState extends State<CategoryScreen> {
         if (categoryProvider.categories.isEmpty) {
           categoryProvider.fetchCategories();
         }
-        productProvider.fetchProducts(allowedStoreIds: allowedStoreIds);
+        productProvider.fetchProducts(
+          allowedStoreIds: allowedStoreIds,
+          marketplace: true,
+        );
       }
     });
   }
@@ -182,7 +185,10 @@ class _CategoryScreenState extends State<CategoryScreen> {
         allowedStoreIds: allowedStoreIds,
       );
     } else {
-      await productProvider.fetchProducts(allowedStoreIds: allowedStoreIds);
+      await productProvider.fetchProducts(
+        allowedStoreIds: allowedStoreIds,
+        marketplace: true,
+      );
     }
   }
 
@@ -207,7 +213,10 @@ class _CategoryScreenState extends State<CategoryScreen> {
       );
     } else {
       await Future.wait([
-        productProvider.refresh(allowedStoreIds: allowedStoreIds),
+        productProvider.refresh(
+          allowedStoreIds: allowedStoreIds,
+          marketplace: true,
+        ),
         categoryProvider.fetchCategories(refresh: true),
       ]);
     }
@@ -393,7 +402,10 @@ class _CategoryScreenState extends State<CategoryScreen> {
                 Provider.of<ProductProvider>(
                   context,
                   listen: false,
-                ).fetchProducts(allowedStoreIds: allowedStoreIds);
+                ).fetchProducts(
+                  allowedStoreIds: allowedStoreIds,
+                  marketplace: true,
+                );
               },
               tooltip: 'رجوع',
             )
@@ -866,12 +878,22 @@ class _CategoryScreenState extends State<CategoryScreen> {
   Widget _buildProductsSection(ProductProvider productProvider) {
     final theme = Theme.of(context);
     final colorScheme = theme.colorScheme;
+    final isCategory = _selectedCategory != null;
+    final products = isCategory
+        ? productProvider.marketplaceCategoryProducts
+        : productProvider.marketplaceProducts;
+    final isLoading = isCategory
+        ? productProvider.isMarketplaceCategoryLoading
+        : productProvider.isMarketplaceLoading;
+    final error = isCategory
+        ? productProvider.marketplaceCategoryError
+        : productProvider.marketplaceError;
 
-    if (productProvider.isLoading) {
+    if (isLoading) {
       return _buildProductsShimmer(colorScheme);
     }
 
-    if (productProvider.error != null && productProvider.products.isEmpty) {
+    if (error != null && products.isEmpty) {
       return Center(
         child: Padding(
           padding: const EdgeInsets.all(24.0),
@@ -893,7 +915,7 @@ class _CategoryScreenState extends State<CategoryScreen> {
               ),
               const SizedBox(height: 12),
               Text(
-                productProvider.error!,
+                error,
                 style: theme.textTheme.bodyMedium?.copyWith(
                   color: colorScheme.onSurfaceVariant,
                 ),
@@ -917,7 +939,7 @@ class _CategoryScreenState extends State<CategoryScreen> {
       );
     }
 
-    if (productProvider.products.isEmpty) {
+    if (products.isEmpty) {
       return Center(
         child: Padding(
           padding: const EdgeInsets.all(24.0),
@@ -987,7 +1009,7 @@ class _CategoryScreenState extends State<CategoryScreen> {
                 childAspectRatio: 0.68,
               ),
               delegate: SliverChildBuilderDelegate((context, index) {
-                final product = productProvider.products[index];
+                final product = products[index];
                 return TweenAnimationBuilder<double>(
                   tween: Tween(begin: 0, end: 1),
                   duration: Duration(milliseconds: 200 + (index * 30)),
@@ -1050,7 +1072,7 @@ class _CategoryScreenState extends State<CategoryScreen> {
                             },
                       ),
                 );
-              }, childCount: productProvider.products.length),
+              }, childCount: products.length),
             ),
           ),
         ],

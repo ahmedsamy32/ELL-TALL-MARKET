@@ -414,7 +414,10 @@ class MainNavigationScreenState extends State<MainNavigationScreen> {
       final productProvider = context.read<ProductProvider>();
       final categoryProvider = context.read<CategoryProvider>();
       await Future.wait([
-        productProvider.fetchProducts(allowedStoreIds: allowedStoreIds),
+        productProvider.fetchProducts(
+          allowedStoreIds: allowedStoreIds,
+          marketplace: true,
+        ),
         categoryProvider.applyAvailabilityScope(allowedStoreIds: allowedStoreIds),
       ]);
     } catch (e) {

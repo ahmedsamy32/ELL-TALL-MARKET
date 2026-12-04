@@ -40,6 +40,8 @@ class _SearchScreenState extends State<SearchScreen> {
   String? _searchError;
   List<String> _suggestions = [];
   bool _showSuggestions = false;
+  int _suggestionRequest = 0;
+  int _searchRequest = 0;
   Set<String> _storeIdsWithCoupons = {};
 
   @override
@@ -77,6 +79,7 @@ class _SearchScreenState extends State<SearchScreen> {
     );
     final userId = supabaseProvider.currentUser?.id ?? 'guest';
     final history = await _searchHistoryService.getSearchHistory(userId);
+    if (!mounted) return;
     setState(() {
       _searchHistory = history;
     });
@@ -101,7 +104,7 @@ class _SearchScreenState extends State<SearchScreen> {
     );
     final userId = supabaseProvider.currentUser?.id ?? 'guest';
     await _searchHistoryService.saveSearch(userId, query);
-    await _loadSearchHistory();
+    if (mounted) await _loadSearchHistory();
   }
 
   Future<void> _removeSearch(String query) async {
@@ -125,6 +128,7 @@ class _SearchScreenState extends State<SearchScreen> {
   }
 
   Future<void> _loadSuggestions(String query) async {
+    final request = ++_suggestionRequest;
     if (query.trim().isEmpty || query.length < 2) {
       setState(() {
         _suggestions = [];
@@ -146,7 +150,9 @@ class _SearchScreenState extends State<SearchScreen> {
       final result = await _universalSearchService.search(
         query,
         allowedStoreIds: allowedStoreIds,
+        productLimit: 5,
       );
+      if (!mounted || request != _suggestionRequest) return;
 
       final availableCategoryIds = categoryProvider.availableCategoryIds;
       final categories =
@@ -183,6 +189,8 @@ class _SearchScreenState extends State<SearchScreen> {
   }
 
   Future<void> _performSearch(String query) async {
+    final request = ++_searchRequest;
+    _suggestionRequest++;
     AppLogger.info('بدء البحث عن: "$query"');
 
     setState(() {
@@ -193,6 +201,7 @@ class _SearchScreenState extends State<SearchScreen> {
       setState(() {
         _searchResult = null;
         _searchError = null;
+        _isSearching = false;
       });
       return;
     }
@@ -217,6 +226,7 @@ class _SearchScreenState extends State<SearchScreen> {
         query,
         allowedStoreIds: allowedStoreIds,
       );
+      if (!mounted || request != _searchRequest) return;
 
       final availableCategoryIds = categoryProvider.availableCategoryIds;
       final filteredCategories =
@@ -242,6 +252,7 @@ class _SearchScreenState extends State<SearchScreen> {
       });
     } catch (e) {
       AppLogger.error('خطأ في البحث', e);
+      if (!mounted || request != _searchRequest) return;
       setState(() {
         _searchError = e.toString();
         _isSearching = false;

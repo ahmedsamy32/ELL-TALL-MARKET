@@ -122,6 +122,34 @@ $$;
 -- Grant execute permission
 GRANT EXECUTE ON FUNCTION public.is_admin() TO authenticated;
 
+-- Protect the profile fields used to authorize administrator policies.
+CREATE OR REPLACE FUNCTION public.guard_market_profile_access()
+RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = ''
+AS $
+BEGIN
+  IF current_user NOT IN ('anon', 'authenticated') THEN
+    RETURN NEW;
+  END IF;
+  IF TG_OP = 'UPDATE' THEN
+    IF (NEW.id, NEW.role, NEW.is_active) IS NOT DISTINCT FROM (OLD.id, OLD.role, OLD.is_active) THEN
+      RETURN NEW;
+    END IF;
+  ELSIF NEW.id = auth.uid() AND NEW.role = 'client' AND NEW.is_active IS TRUE THEN
+    RETURN NEW;
+  END IF;
+  IF public.is_admin() THEN
+    RETURN NEW;
+  END IF;
+  RAISE EXCEPTION 'Account permissions must be assigned by an administrator' USING ERRCODE = '42501';
+END;
+$;
+
+CREATE TRIGGER guard_market_profile_access
+  BEFORE INSERT OR UPDATE ON public.profiles
+  FOR EACH ROW EXECUTE FUNCTION public.guard_market_profile_access();
+
 -- 🔑 Allow admins to INSERT new users (NO RECURSION!)
 CREATE POLICY "Admins can insert users" ON public.profiles
   FOR INSERT 
@@ -558,6 +586,17 @@ CREATE POLICY "Store sections public read" ON public.store_sections
   FOR SELECT USING (
     is_active = TRUE
     OR EXISTS (SELECT 1 FROM public.stores s WHERE s.id = store_sections.store_id AND s.merchant_id = auth.uid())
+  );
+
+CREATE POLICY "Admin full access on store_sections"
+  ON public.store_sections FOR ALL TO authenticated
+  USING (
+    (SELECT public.is_admin())
+    AND EXISTS (SELECT 1 FROM public.profiles p WHERE p.id = (SELECT auth.uid()) AND p.is_active IS DISTINCT FROM false)
+  )
+  WITH CHECK (
+    (SELECT public.is_admin())
+    AND EXISTS (SELECT 1 FROM public.profiles p WHERE p.id = (SELECT auth.uid()) AND p.is_active IS DISTINCT FROM false)
   );
 
 CREATE POLICY "Store sections owner manage" ON public.store_sections

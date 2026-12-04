@@ -40,6 +40,8 @@ class ProductCard extends StatelessWidget {
   /// البطاقة المضغوطة (للشبكات) - Material Design 3
   Widget _buildCompactCard(BuildContext context) {
     final colorScheme = Theme.of(context).colorScheme;
+    final isAvailable = product.isAvailable;
+    final sellerCount = product.availableSellerCount;
 
     return Card(
       elevation: 0,
@@ -74,7 +76,7 @@ class ProductCard extends StatelessWidget {
                         : _buildPlaceholderImage(null, colorScheme),
                   ),
                   // غطاء رمادي عند نفاد المخزون
-                  if (!product.inStock || product.stockQuantity <= 0)
+                  if (!isAvailable)
                     Positioned.fill(
                       child: ClipRRect(
                         borderRadius: BorderRadius.vertical(
@@ -137,9 +139,7 @@ class ProductCard extends StatelessWidget {
                     ),
                   ),
                   // تنبيه آخر قطع - يمين (فقط عند وجود مخزون قليل)
-                  if (product.inStock &&
-                      product.stockQuantity > 0 &&
-                      product.stockQuantity < 10)
+                  if (isAvailable && product.stockQuantity < 10)
                     Positioned(
                       top: 6,
                       right: 6,
@@ -158,6 +158,35 @@ class ProductCard extends StatelessWidget {
                             color: Colors.white,
                             fontSize: 10,
                             fontWeight: FontWeight.bold,
+                          ),
+                        ),
+                      ),
+                    ),
+                  if (sellerCount > 1)
+                    PositionedDirectional(
+                      start: 6,
+                      end: 6,
+                      bottom: 6,
+                      child: Align(
+                        alignment: AlignmentDirectional.centerStart,
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 6,
+                            vertical: 2,
+                          ),
+                          decoration: BoxDecoration(
+                            color: colorScheme.primaryContainer,
+                            borderRadius: BorderRadius.circular(4),
+                          ),
+                          child: Text(
+                            'متوفر لدى $sellerCount تجار',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              color: colorScheme.onPrimaryContainer,
+                              fontSize: 10,
+                              fontWeight: FontWeight.bold,
+                            ),
                           ),
                         ),
                       ),
@@ -188,7 +217,7 @@ class ProductCard extends StatelessWidget {
                     Row(
                       children: [
                         Text(
-                          '${product.price.toStringAsFixed(0)} ج.م',
+                          '${_formatPrice(product.price)} ج.م',
                           style: TextStyle(
                             fontWeight: FontWeight.bold,
                             color: colorScheme.primary,
@@ -202,7 +231,7 @@ class ProductCard extends StatelessWidget {
                           const SizedBox(width: 4),
                           Flexible(
                             child: Text(
-                              '${product.comparePrice!.toStringAsFixed(0)} ج.م',
+                              '${_formatPrice(product.comparePrice!)} ج.م',
                               style: TextStyle(
                                 decoration: TextDecoration.lineThrough,
                                 fontSize: 10,
@@ -252,9 +281,7 @@ class ProductCard extends StatelessWidget {
                           Material(
                             color: Colors.transparent,
                             child: InkWell(
-                              onTap:
-                                  (product.inStock &&
-                                      product.stockQuantity > 0)
+                              onTap: isAvailable
                                   ? () {
                                       HapticFeedback.lightImpact();
                                       onBuyPressed?.call();
@@ -264,9 +291,7 @@ class ProductCard extends StatelessWidget {
                               child: Container(
                                 padding: const EdgeInsets.all(5),
                                 decoration: BoxDecoration(
-                                  color:
-                                      (product.inStock &&
-                                          product.stockQuantity > 0)
+                                  color: isAvailable
                                       ? colorScheme.primaryContainer
                                       : colorScheme.surfaceContainerHighest,
                                   shape: BoxShape.circle,
@@ -274,9 +299,7 @@ class ProductCard extends StatelessWidget {
                                 child: Icon(
                                   Icons.add_rounded,
                                   size: 16,
-                                  color:
-                                      (product.inStock &&
-                                          product.stockQuantity > 0)
+                                  color: isAvailable
                                       ? colorScheme.onPrimaryContainer
                                       : colorScheme.outline,
                                 ),
@@ -294,6 +317,9 @@ class ProductCard extends StatelessWidget {
       ),
     );
   }
+
+  String _formatPrice(double price) =>
+      price.toStringAsFixed(price % 1 == 0 ? 0 : 2);
 
   /// صورة مؤقتة بسيطة عند عدم وجود صورة للمنتج
   Widget _buildPlaceholderImage(double? height, [ColorScheme? colorScheme]) {

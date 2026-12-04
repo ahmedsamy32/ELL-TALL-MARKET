@@ -73,6 +73,196 @@ class ProductService {
   static final SupabaseClient _supabase = Supabase.instance.client;
   static const int _pageSize = 20; // عدد المنتجات في كل صفحة
 
+  /// Loads the public catalog and selects one offer for each product group.
+  static Future<List<ProductModel>> getMarketplaceCatalog({
+    List<String>? allowedStoreIds,
+    String? categoryId,
+  }) async {
+    if (allowedStoreIds?.isEmpty == true) return [];
+    var query = _marketplaceOfferQuery(allowedStoreIds);
+    if (categoryId != null) query = query.eq('category_id', categoryId);
+
+    final products = await _readMarketplaceRows(
+      query.order('created_at', ascending: false).order('id', ascending: true),
+    );
+    if (categoryId != null) {
+      return getMarketplaceProducts(products, allowedStoreIds: allowedStoreIds);
+    }
+    return _marketplaceCards(products, products);
+  }
+
+  /// Finds the best offer for each item represented by the listing or search.
+  static Future<List<ProductModel>> getMarketplaceProducts(
+    Iterable<ProductModel> products, {
+    List<String>? allowedStoreIds,
+  }) async {
+    final allowedStores = allowedStoreIds?.toSet();
+    final seeds = products
+        .where(
+          (product) =>
+              product.isActive &&
+              (allowedStores == null ||
+                  allowedStores.contains(product.storeId)),
+        )
+        .toList();
+    final offers = await _findMarketplaceOffers(seeds, allowedStoreIds);
+    return _marketplaceCards(offers.seeds, offers.products);
+  }
+
+  /// Returns active offers, with the cheapest available offer first.
+  static Future<List<ProductModel>> getMarketplaceOffers(
+    ProductModel product,
+  ) async {
+    final offers = await _findMarketplaceOffers([product], null);
+    return _groupOffers(offers.seeds, offers.products).single
+      ..sort(_compareOffers);
+  }
+
+  static PostgrestFilterBuilder<PostgrestList> _marketplaceOfferQuery(
+    List<String>? allowedStoreIds,
+  ) {
+    var query = _supabase
+        .from('products')
+        .select('*, stores!inner(name)')
+        .eq('is_active', true)
+        .eq('stores.is_active', true);
+    if (allowedStoreIds != null) {
+      query = query.inFilter('store_id', allowedStoreIds);
+    }
+    return query;
+  }
+
+  static Future<List<ProductModel>> _readMarketplaceRows(
+    PostgrestTransformBuilder<PostgrestList> query,
+  ) async {
+    final products = <ProductModel>[];
+    const pageSize = 500;
+    for (var offset = 0; ; offset += pageSize) {
+      final rows = await query.range(offset, offset + pageSize - 1);
+      products.addAll(rows.map(ProductModel.fromMap));
+      if (rows.length < pageSize) return products;
+    }
+  }
+
+  static Iterable<({String column, String value})> _offerKeys(
+    ProductModel product,
+  ) sync* {
+    final barcode = product.barcode;
+    final warehouseCode = product.warehouseCode;
+    if (barcode != null && barcode.trim().isNotEmpty) {
+      yield (column: 'barcode', value: barcode);
+    }
+    if (warehouseCode != null && warehouseCode.trim().isNotEmpty) {
+      yield (column: 'warehouse_code', value: warehouseCode);
+    }
+  }
+
+  static Future<({List<ProductModel> seeds, Iterable<ProductModel> products})>
+  _findMarketplaceOffers(
+    List<ProductModel> seeds,
+    List<String>? allowedStoreIds,
+  ) async {
+    final products = {for (final product in seeds) product.id: product};
+    final queriedKeys = <({String column, String value})>{};
+    var pending = seeds;
+    while (pending.isNotEmpty) {
+      final keys = <String, List<String>>{};
+      for (final product in pending) {
+        for (final key in _offerKeys(product)) {
+          if (queriedKeys.add(key)) {
+            (keys[key.column] ??= []).add(key.value);
+          }
+        }
+      }
+
+      final queries = <PostgrestTransformBuilder<PostgrestList>>[];
+      for (final entry in keys.entries) {
+        // Keep individual URLs small and paginate each query independently.
+        const batchSize = 40;
+        for (var start = 0; start < entry.value.length; start += batchSize) {
+          final values = entry.value.skip(start).take(batchSize).toList();
+          queries.add(
+            _marketplaceOfferQuery(allowedStoreIds)
+                .inFilter(entry.key, values)
+                .order('id', ascending: true),
+          );
+        }
+      }
+
+      pending = [];
+      const concurrentQueries = 4;
+      for (var start = 0; start < queries.length; start += concurrentQueries) {
+        final batch = queries.skip(start).take(concurrentQueries);
+        final results = await Future.wait(batch.map(_readMarketplaceRows));
+        for (final matches in results) {
+          for (final match in matches) {
+            products[match.id] = match;
+            pending.add(match);
+          }
+        }
+      }
+    }
+    return (
+      seeds: seeds.map((seed) => products[seed.id]!).toList(),
+      products: products.values,
+    );
+  }
+
+  static List<List<ProductModel>> _groupOffers(
+    Iterable<ProductModel> seeds,
+    Iterable<ProductModel> products,
+  ) {
+    final byKey = <({String column, String value}), List<ProductModel>>{};
+    for (final product in products) {
+      for (final key in _offerKeys(product)) {
+        (byKey[key] ??= []).add(product);
+      }
+    }
+
+    final groups = <List<ProductModel>>[];
+    final visited = <String>{};
+    for (final seed in seeds) {
+      if (!visited.add(seed.id)) continue;
+      final group = [seed];
+      for (var index = 0; index < group.length; index++) {
+        for (final key in _offerKeys(group[index])) {
+          // Each code is expanded once, even if several offers share it.
+          for (final match in byKey.remove(key) ?? const <ProductModel>[]) {
+            if (visited.add(match.id)) group.add(match);
+          }
+        }
+      }
+      groups.add(group);
+    }
+    return groups;
+  }
+
+  static int _compareOffers(ProductModel a, ProductModel b) {
+    if (a.isAvailable != b.isAvailable) return a.isAvailable ? -1 : 1;
+    final price = a.price.compareTo(b.price);
+    return price == 0 ? a.id.compareTo(b.id) : price;
+  }
+
+  static List<ProductModel> _marketplaceCards(
+    Iterable<ProductModel> seeds,
+    Iterable<ProductModel> products,
+  ) {
+    return _groupOffers(seeds, products).map((group) {
+      var winner = group.first;
+      var listedAt = winner.createdAt;
+      final availableSellers = <String>{};
+      for (final offer in group) {
+        if (_compareOffers(offer, winner) < 0) winner = offer;
+        if (offer.isAvailable) availableSellers.add(offer.storeId);
+        if (offer.createdAt.isAfter(listedAt)) listedAt = offer.createdAt;
+      }
+      return winner.copyWith(
+        availableSellerCount: availableSellers.length,
+        marketplaceListedAt: listedAt,
+      );
+    }).toList();
+  }
+
   // ===== جلب كل المنتجات مع دعم Pagination والفلترة المتقدمة =====
   static Future<List<ProductModel>> getProducts({
     int page = 1,
@@ -194,6 +384,7 @@ class ProductService {
 
       final response = await query
           .order('created_at', ascending: false)
+          .order('id', ascending: true)
           .range(startIndex, startIndex + _pageSize - 1);
 
       return (response as List)
