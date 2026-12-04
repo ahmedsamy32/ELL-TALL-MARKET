@@ -3576,16 +3576,22 @@ function createStickerElement(product, sizeClass = "size-50x25") {
   const symbol = document.createElement("div");
   symbol.className = "warehouse-qr-symbol";
   symbol.innerHTML = createAdminQrSvg(code);
+  const heading = document.createElement("div");
+  const brand = document.createElement("div");
+  brand.className = "label-fbn-brand";
+  brand.dir = "ltr";
+  brand.textContent = "FBS • سوق التل";
   const title = document.createElement("div");
   title.className = "warehouse-qr-title";
   title.textContent = product.name || "بدون اسم";
+  heading.append(brand, title);
   const codeText = document.createElement("bdi");
   codeText.className = "warehouse-qr-code";
   codeText.textContent = code;
   const price = document.createElement("div");
   price.className = "warehouse-qr-price";
   price.textContent = formatPosMoney(product.price);
-  container.append(symbol, title, codeText, price);
+  container.append(symbol, heading, codeText, price);
   return container;
 }
 
