@@ -8,10 +8,11 @@ import 'package:ell_tall_market/services/permission_service.dart';
 // import 'package:image_cropper/image_cropper.dart';
 import 'package:provider/provider.dart';
 import 'package:ell_tall_market/models/product_model.dart';
-import 'package:ell_tall_market/providers/merchant_provider.dart';
 import 'package:ell_tall_market/providers/supabase_provider.dart';
 import 'package:ell_tall_market/core/logger.dart';
 import 'package:ell_tall_market/services/product_service.dart';
+import 'package:ell_tall_market/services/merchant_store_scope.dart';
+import 'package:ell_tall_market/widgets/fbs_warehouse_status.dart';
 import 'package:ell_tall_market/services/store_service.dart';
 import 'package:ell_tall_market/screens/merchant/merchant_settings_screen.dart';
 import 'package:ell_tall_market/services/template_service.dart';
@@ -25,7 +26,9 @@ import 'package:ell_tall_market/utils/responsive_helper.dart';
 class AddEditProductScreen extends StatefulWidget {
   final ProductModel? product;
 
-  const AddEditProductScreen({super.key, this.product});
+  const AddEditProductScreen({super.key, this.product, this.storeId});
+
+  final String? storeId;
 
   @override
   State<AddEditProductScreen> createState() => _AddEditProductScreenState();
@@ -39,7 +42,6 @@ class _AddEditProductScreenState extends State<AddEditProductScreen> {
   final _nameController = TextEditingController();
   final _descriptionController = TextEditingController();
   final _priceController = TextEditingController();
-  final _stockController = TextEditingController();
 
   // ===========================================================================
   // 2. Services & Helpers
@@ -57,7 +59,8 @@ class _AddEditProductScreenState extends State<AddEditProductScreen> {
   String? _selectedSectionId;
   List<Map<String, dynamic>> _storeSections = [];
   bool _existingGalleryLoaded = false;
-  bool _isActive = true;
+  MerchantStoreScope? _merchantScope;
+  ProductModel? _product;
 
   // ===========================================================================
   // 6. Addons
@@ -89,7 +92,6 @@ class _AddEditProductScreenState extends State<AddEditProductScreen> {
   final List<_AttributeDraft> _attributeDrafts = [];
   final List<ProductVariant> _variants = [];
   final Map<String, TextEditingController> _variantPriceControllers = {};
-  final Map<String, TextEditingController> _variantStockControllers = {};
   Timer? _debounceTimer;
   StreamSubscription<bool>? _keyboardSubscription;
 
@@ -132,16 +134,9 @@ class _AddEditProductScreenState extends State<AddEditProductScreen> {
   }
 
   void _initializeData() {
-    if (widget.product != null) {
-      _initializeForm(widget.product!);
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        _loadExistingGalleryImages(
-          storeId: widget.product!.storeId,
-          productId: widget.product!.id,
-        );
-      });
-    }
-    WidgetsBinding.instance.addPostFrameCallback((_) => _loadContext());
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _loadContext();
+    });
   }
 
   void _setupKeyboardListener() {
@@ -164,14 +159,10 @@ class _AddEditProductScreenState extends State<AddEditProductScreen> {
     _nameController.dispose();
     _descriptionController.dispose();
     _priceController.dispose();
-    _stockController.dispose();
     for (final draft in _attributeDrafts) {
       draft.dispose();
     }
     for (final controller in _variantPriceControllers.values) {
-      controller.dispose();
-    }
-    for (final controller in _variantStockControllers.values) {
       controller.dispose();
     }
     super.dispose();
@@ -193,10 +184,8 @@ class _AddEditProductScreenState extends State<AddEditProductScreen> {
     _nameController.text = product.name;
     _descriptionController.text = product.description ?? '';
     _priceController.text = product.price.toStringAsFixed(2);
-    _stockController.text = product.stockQuantity.toString();
     _imageUrl = product.imageUrl;
     _selectedSectionId = product.sectionId;
-    _isActive = product.isActive;
 
     // تحميل الإضافات
     _addons.clear();
@@ -249,22 +238,10 @@ class _AddEditProductScreenState extends State<AddEditProductScreen> {
           text: variant.price != null ? variant.price!.toStringAsFixed(2) : '',
         );
       }
-      if (!_variantStockControllers.containsKey(variant.id)) {
-        _variantStockControllers[variant.id] = TextEditingController(
-          text: variant.stockQuantity != null ? variant.stockQuantity!.toString() : '',
-        );
-      }
     }
 
     final activeIds = _variants.map((v) => v.id).toSet();
     _variantPriceControllers.removeWhere((id, controller) {
-      if (!activeIds.contains(id)) {
-        controller.dispose();
-        return true;
-      }
-      return false;
-    });
-    _variantStockControllers.removeWhere((id, controller) {
       if (!activeIds.contains(id)) {
         controller.dispose();
         return true;
@@ -401,117 +378,48 @@ class _AddEditProductScreenState extends State<AddEditProductScreen> {
   }
 
   Future<void> _loadContext() async {
-    if (widget.product != null) {
-      // في حالة التعديل، نحتاج لجلب معلومات المتجر لمعرفة الفئة
-      try {
-        final store = await StoreService.getStoreById(widget.product!.storeId);
-        if (!mounted) return;
-
-        // Resolve store.category name to UUID if needed
-        String? resolvedCategoryId = widget.product!.categoryId;
-        if (store?.category != null && store!.category!.isNotEmpty) {
-          if (!RegExp(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$',
-                  caseSensitive: false)
-              .hasMatch(store.category!)) {
-            try {
-              final cat = await CategoryService.getCategoryByName(store.category!);
-              if (cat != null) {
-                resolvedCategoryId = cat.id;
-                AppLogger.info('Resolved store category name "${store.category}" to UUID "$resolvedCategoryId"');
-              }
-            } catch (e) {
-              AppLogger.warning('⚠️ فشل جلب معرف الفئة من الاسم: $e');
-            }
-          } else {
-            resolvedCategoryId = store.category;
-          }
-        }
-
-        setState(() {
-          _storeId = widget.product!.storeId;
-          // خزّن UUID الفئة مباشرة من المتجر (بدون تحميل اسم الفئة)
-          _storeCategoryId = resolvedCategoryId ?? store?.category ?? widget.product?.categoryId;
-          _isLoading = false;
-        });
-
-        await _loadStoreSections();
-      } catch (e) {
-        AppLogger.error('❌ Error loading store/category', e);
-        if (mounted) {
-          setState(() {
-            _storeId = widget.product!.storeId;
-            _isLoading = false;
-          });
-          await _loadStoreSections();
-        }
-      }
-      return;
-    }
     try {
-      final authProvider = Provider.of<SupabaseProvider>(
-        context,
-        listen: false,
+      final routeProduct = widget.product;
+      final scope = await MerchantStoreScope.require(
+        storeId: widget.storeId ?? routeProduct?.storeId,
       );
-      final profile = authProvider.currentUserProfile;
-
-      if (profile == null) {
-        _showError('لم يتم العثور على الملف الشخصي');
-        return;
+      scope.checkRestaurant(storeId: routeProduct?.storeId);
+      final product = routeProduct == null ? null : await ProductService.getProductById(
+        routeProduct.id,
+        merchantScope: scope,
+      );
+      if (routeProduct != null && product == null) {
+        throw StateError('المنتج غير موجود في متجر التاجر الحالي.');
       }
 
-      final merchantProvider = Provider.of<MerchantProvider>(
-        context,
-        listen: false,
-      );
-      await merchantProvider.fetchMerchantByProfileId(profile.id);
-      final merchant = merchantProvider.selectedMerchant;
-
-      if (merchant == null) {
-        _showError('لم يتم العثور على بيانات التاجر');
-        return;
+      final category = scope.store.category;
+      String? categoryId = product?.categoryId;
+      if (categoryId == null && category != null && category.isNotEmpty) {
+        final uuidPattern = RegExp(r'^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$', caseSensitive: false);
+        categoryId = uuidPattern.hasMatch(category)
+            ? category
+            : (await CategoryService.getCategoryByName(category))?.id;
       }
-
-      final stores = await StoreService.getMerchantStores(merchant.id);
-
       if (!mounted) return;
-
-      if (stores.isEmpty) {
-        _showError('لم يتم العثور على متجر مرتبط بحسابك');
-        return;
-      }
-
-      final firstStore = stores.first;
-
-      // Resolve store.category name to UUID if needed
-      String? resolvedCategoryId;
-      if (firstStore.category != null && firstStore.category!.isNotEmpty) {
-        if (!RegExp(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$',
-                caseSensitive: false)
-            .hasMatch(firstStore.category!)) {
-          try {
-            final cat = await CategoryService.getCategoryByName(firstStore.category!);
-            if (cat != null) {
-              resolvedCategoryId = cat.id;
-              AppLogger.info('Resolved store category name "${firstStore.category}" to UUID "$resolvedCategoryId"');
-            }
-          } catch (e) {
-            AppLogger.warning('⚠️ فشل جلب معرف الفئة من الاسم: $e');
-          }
-        } else {
-          resolvedCategoryId = firstStore.category;
-        }
-      }
+      scope.check();
 
       setState(() {
-        _storeId = firstStore.id;
-        _storeCategoryId = resolvedCategoryId ?? firstStore.category; // UUID الفئة
+        _merchantScope = scope;
+        _storeId = scope.storeId;
+        _storeCategoryId = categoryId;
+        _product = product;
+        if (product != null) _initializeForm(product);
         _isLoading = false;
       });
 
       await _loadStoreSections();
-    } catch (e) {
+      if (product != null && scope.isCurrent) {
+        await _loadExistingGalleryImages(storeId: scope.storeId, productId: product.id);
+      }
+    } catch (error) {
       if (!mounted) return;
-      _showError('فشل تحميل بيانات المتجر: ${e.toString()}');
+      AppLogger.error('تعذر تحميل نموذج منتج المستودع', error);
+      _showError('تعذر فتح منتج تابع لمتجرك.');
     }
   }
 
@@ -670,6 +578,9 @@ class _AddEditProductScreenState extends State<AddEditProductScreen> {
 
   @override
   Widget build(BuildContext context) {
+    context.watch<SupabaseProvider>();
+    final canEdit = _merchantScope?.isCurrent == true &&
+        _merchantScope?.isRestaurant == true;
     return PopScope(
       canPop: false,
       onPopInvokedWithResult: (bool didPop, dynamic result) async {
@@ -682,40 +593,16 @@ class _AddEditProductScreenState extends State<AddEditProductScreen> {
       child: Scaffold(
         appBar: AppBar(
           title: Text(
-            widget.product == null ? 'إضافة منتج جديد' : 'تعديل المنتج',
+            _merchantScope?.isRestaurant == true
+                ? widget.product == null ? 'إضافة صنف للقائمة' : 'تعديل صنف القائمة'
+                : widget.product == null ? 'إضافة منتج جديد' : 'تعديل المنتج',
           ),
           centerTitle: true,
           backgroundColor: Colors.white,
           elevation: 1,
           iconTheme: const IconThemeData(color: Colors.black),
           actions: [
-            IconButton(
-              icon: Icon(
-                _isActive ? Icons.visibility : Icons.visibility_off,
-                color: _isActive ? Colors.green : Colors.grey,
-              ),
-              tooltip: _isActive
-                  ? 'تفعيل المنتج (اضغط للتعطيل)'
-                  : 'تعطيل المنتج (اضغط للتفعيل)',
-              onPressed: () {
-                setState(() {
-                  _isActive = !_isActive;
-                });
-                ScaffoldMessenger.of(context).showSnackBar(
-                  SnackBar(
-                    content: Text(
-                      _isActive
-                          ? 'تم تفعيل المنتج 🔓'
-                          : 'تم إيقاف تفعيل المنتج 🔒',
-                    ),
-                    duration: const Duration(seconds: 1),
-                    behavior: SnackBarBehavior.floating,
-                  ),
-                );
-              },
-            ),
-            // Show duplicate button only in edit mode
-            if (widget.product != null)
+            if (_product != null && canEdit)
               IconButton(
                 icon: const Icon(Icons.content_copy),
                 tooltip: 'نسخ المنتج',
@@ -728,6 +615,8 @@ class _AddEditProductScreenState extends State<AddEditProductScreen> {
           maxWidth: 700,
           child: _isLoading
               ? _buildShimmerForm()
+              : !canEdit
+              ? const Center(child: Text('المنتج غير متاح لهذا الحساب.'))
               : SingleChildScrollView(
                   child: Form(
                     key: _formKey,
@@ -747,7 +636,9 @@ class _AddEditProductScreenState extends State<AddEditProductScreen> {
                   ),
                 ),
         ),
-        floatingActionButton: _isSaving
+        floatingActionButton: _isLoading || !canEdit
+            ? null
+            : _isSaving
             ? AppShimmer.wrap(
                 context,
                 child: AppShimmer.circle(context, size: 56),
@@ -1607,30 +1498,14 @@ class _AddEditProductScreenState extends State<AddEditProductScreen> {
                     },
                   ),
                 ),
-                const SizedBox(width: 16),
-                Expanded(
-                  child: TextFormField(
-                    controller: _stockController,
-                    textInputAction: TextInputAction.next,
-                    decoration: const InputDecoration(
-                      labelText: 'الكمية *',
-                      border: OutlineInputBorder(),
-                      prefixIcon: Icon(Icons.inventory),
-                    ),
-                    keyboardType: TextInputType.number,
-                    validator: (value) {
-                      if (value == null || value.trim().isEmpty) {
-                        return 'مطلوب';
-                      }
-                      if (int.tryParse(value) == null) {
-                        return 'رقم غير صحيح';
-                      }
-                      return null;
-                    },
-                  ),
-                ),
               ],
             ),
+            const SizedBox(height: 16),
+            if (_merchantScope?.isRestaurant == false) ...[
+              FbsWarehouseStatus(product: _product),
+              if (_product == null || _product?.reviewStatus == 'pending')
+                const Text('يتطلب النشر مراجعة الإدارة والتحقق من الباركود.'),
+            ],
             const SizedBox(height: 16),
             TextFormField(
               controller: _descriptionController,
@@ -1860,7 +1735,6 @@ class _AddEditProductScreenState extends State<AddEditProductScreen> {
               itemBuilder: (context, index) {
                 final variant = _variants[index];
                 final priceController = _variantPriceControllers[variant.id];
-                final stockController = _variantStockControllers[variant.id];
 
                 final displayName = variant.variantName;
 
@@ -1909,21 +1783,12 @@ class _AddEditProductScreenState extends State<AddEditProductScreen> {
                               },
                             ),
                           ),
-                          const SizedBox(width: 12),
-                          Expanded(
-                            child: TextFormField(
-                              controller: stockController,
-                              keyboardType: TextInputType.number,
-                              decoration: const InputDecoration(
-                                labelText: 'الكمية في المخزن',
-                                border: OutlineInputBorder(),
-                                isDense: true,
-                              ),
-                              onChanged: (val) {
-                                _variantsTouched = true;
-                              },
+                          if (_merchantScope?.isRestaurant == false) ...[
+                            const SizedBox(width: 12),
+                            Expanded(
+                              child: Text('مخزون المستودع: ${variant.stockQuantity ?? 0}'),
                             ),
-                          ),
+                          ],
                         ],
                       ),
                     ],
@@ -2966,11 +2831,11 @@ class _AddEditProductScreenState extends State<AddEditProductScreen> {
 
   /// Duplicates the current product with confirmation dialog
   Future<void> _duplicateProduct() async {
-    if (widget.product == null || _isSaving) return;
+    if (_product == null || _isSaving) return;
 
     final confirmed = await _showConfirmSheet(
       title: 'نسخ المنتج',
-      message: 'هل تريد إنشاء نسخة من "${widget.product!.name}"?',
+      message: 'هل تريد إنشاء نسخة من "${_product!.name}"?',
       confirmText: 'نسخ',
     );
 
@@ -2979,7 +2844,7 @@ class _AddEditProductScreenState extends State<AddEditProductScreen> {
     setState(() => _isSaving = true);
 
     try {
-      final duplicated = await ProductService.duplicateProduct(widget.product!);
+      final duplicated = await ProductService.duplicateProduct(_product!, merchantScope: _merchantScope!);
 
       if (duplicated != null && mounted) {
         // Navigate to edit the duplicated product
@@ -3030,7 +2895,11 @@ class _AddEditProductScreenState extends State<AddEditProductScreen> {
   }
 
   Future<void> _saveProduct() async {
-    if (_isSaving) return;
+    if (_isSaving ||
+        _merchantScope?.isCurrent != true ||
+        _merchantScope?.isRestaurant != true) {
+      return;
+    }
 
     if (!_validateForm()) return;
 
@@ -3044,10 +2913,8 @@ class _AddEditProductScreenState extends State<AddEditProductScreen> {
   Future<void> _performSave() async {
     if (_isSaving) return;
 
-    // عند التعديل على منتج، لو مش مفعل يتفعل تلقائي
-    if (widget.product != null && !_isActive) {
-      _isActive = true;
-    }
+    final scope = _merchantScope;
+    if (!mounted || scope == null || !scope.isCurrent) return;
 
     setState(() => _isSaving = true);
 
@@ -3072,30 +2939,29 @@ class _AddEditProductScreenState extends State<AddEditProductScreen> {
 
     try {
       final price = double.parse(_priceController.text.trim());
-      final stock = int.parse(_stockController.text.trim());
       final description = _descriptionController.text.trim();
       final now = DateTime.now();
 
       final baseProduct = ProductModel(
-        id: widget.product?.id ?? '',
+        id: _product?.id ?? '',
         storeId: _storeId!,
-        categoryId: widget.product?.categoryId ?? _storeCategoryId,
+        categoryId: _product?.categoryId ?? _storeCategoryId,
         sectionId: _selectedSectionId,
         name: _nameController.text.trim(),
         description: description.isEmpty ? null : description,
         price: price,
-        inStock: stock > 0,
-        stockQuantity: stock,
-        imageUrl: widget.product?.imageUrl ?? _imageUrl,
+        inStock: _product?.inStock ?? scope.isRestaurant,
+        stockQuantity: _product?.stockQuantity ?? 0,
+        imageUrl: _product?.imageUrl ?? _imageUrl,
         customFields: {
           for (var field in _customFields)
             if (field['key']!.isNotEmpty && field['value']!.isNotEmpty)
               field['key']!: field['value']!,
         },
-        isActive: _isActive,
+        isActive: _product?.isActive ?? scope.isRestaurant,
         addons: _addons,
-        createdAt: widget.product?.createdAt ?? now,
-        updatedAt: widget.product != null ? now : null,
+        createdAt: _product?.createdAt ?? now,
+        updatedAt: _product != null ? now : null,
       );
 
       AppLogger.info('Saving product...');
@@ -3108,7 +2974,7 @@ class _AddEditProductScreenState extends State<AddEditProductScreen> {
 
       ProductModel? savedProduct;
 
-      if (widget.product == null) {
+      if (_product == null) {
         // إضافة منتج جديد
         final List<XFile> allImages = [];
 
@@ -3135,11 +3001,12 @@ class _AddEditProductScreenState extends State<AddEditProductScreen> {
 
           savedProduct = await ProductService.addProductWithImages(
             product: baseProduct,
+            merchantScope: scope,
             images: imagesBytes,
             imageNames: imageNames,
           );
         } else {
-          savedProduct = await ProductService.addProduct(baseProduct);
+          savedProduct = await ProductService.addProduct(baseProduct, merchantScope: scope);
         }
 
         AppLogger.info('✅ Product created with ID: ${savedProduct?.id}');
@@ -3171,7 +3038,7 @@ class _AddEditProductScreenState extends State<AddEditProductScreen> {
 
           final uploaded = await ProductService.uploadProductImages(
             storeId: _storeId!,
-            productId: widget.product!.id,
+            productId: _product!.id,
             imagesBytesList: imagesBytes,
             fileNames: imageNames,
           );
@@ -3198,11 +3065,11 @@ class _AddEditProductScreenState extends State<AddEditProductScreen> {
           imageUrl: updatedImageUrl,
           imageUrls: finalUrls, // احفظ جميع الصور في imageUrls
         );
-        savedProduct = await ProductService.updateProduct(productToUpdate);
+        savedProduct = await ProductService.updateProduct(productToUpdate, merchantScope: scope);
 
         await ProductService.removeProductImagesNotInUrls(
           storeId: _storeId!,
-          productId: widget.product!.id,
+          productId: _product!.id,
           finalUrls: finalUrls,
         );
 
@@ -3239,7 +3106,7 @@ class _AddEditProductScreenState extends State<AddEditProductScreen> {
 
         // تحديث المنتج بقائمة الإضافات النهائية
         savedProduct = savedProduct.copyWith(addons: finalAddons);
-        savedProduct = await ProductService.updateProduct(savedProduct);
+        savedProduct = await ProductService.updateProduct(savedProduct, merchantScope: scope);
       }
 
       // Save Attributes (Variant Groups) only if the user touched them in this session.
@@ -3287,7 +3154,7 @@ class _AddEditProductScreenState extends State<AddEditProductScreen> {
           );
         }
 
-        await ProductService.saveProductVariantGroups(savedProduct.id, groups);
+        await ProductService.saveProductVariantGroups(savedProduct.id, groups, merchantScope: scope);
         // Correctly attach the new groups to the product object before returning it to the caller
         savedProduct = savedProduct.copyWith(variantGroups: groups);
       }
@@ -3296,15 +3163,13 @@ class _AddEditProductScreenState extends State<AddEditProductScreen> {
       if (savedProduct != null && (_attributesTouched || _variantsTouched)) {
         final activeGroups = _attributesTouched 
             ? (savedProduct.variantGroups ?? []) 
-            : (widget.product?.variantGroups ?? []);
+            : (_product?.variantGroups ?? []);
 
         final List<ProductVariant> variantsToSave = [];
         for (final variant in _variants) {
           final priceText = _variantPriceControllers[variant.id]?.text.trim() ?? '';
-          final stockText = _variantStockControllers[variant.id]?.text.trim() ?? '';
           
           final price = priceText.isNotEmpty ? double.tryParse(priceText) : null;
-          final stock = stockText.isNotEmpty ? int.tryParse(stockText) : null;
 
           final selectedOptions = activeGroups.isNotEmpty ? variant.selectedOptions.map((opt) {
             ProductVariantOption? matchedOption;
@@ -3330,7 +3195,7 @@ class _AddEditProductScreenState extends State<AddEditProductScreen> {
               selectedOptions: selectedOptions,
               sku: variant.sku,
               price: price,
-              stockQuantity: stock,
+              stockQuantity: variant.stockQuantity,
               imageUrl: variant.imageUrl,
               isActive: variant.isActive,
               createdAt: variant.createdAt,
@@ -3339,7 +3204,7 @@ class _AddEditProductScreenState extends State<AddEditProductScreen> {
           );
         }
 
-        await ProductService.saveProductVariants(savedProduct.id, variantsToSave);
+        await ProductService.saveProductVariants(savedProduct.id, variantsToSave, merchantScope: scope);
         savedProduct = savedProduct.copyWith(variants: variantsToSave);
       }
 
@@ -3354,8 +3219,8 @@ class _AddEditProductScreenState extends State<AddEditProductScreen> {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text(
-            widget.product == null
-                ? 'تم إضافة المنتج بنجاح ✅'
+            _product == null
+                ? (scope.isRestaurant ? 'تمت إضافة الصنف إلى القائمة' : 'تم إرسال المنتج لمراجعة الإدارة')
                 : 'تم تحديث المنتج بنجاح ✅',
           ),
           backgroundColor: Colors.green,
@@ -3394,18 +3259,17 @@ class _AddEditProductScreenState extends State<AddEditProductScreen> {
   }
 
   bool _hasUnsavedChanges() {
-    if (widget.product == null) {
+    if (_product == null) {
       return _nameController.text.isNotEmpty ||
           _descriptionController.text.isNotEmpty ||
           _priceController.text.isNotEmpty ||
-          _stockController.text.isNotEmpty ||
           _primaryNewImage != null ||
           _pickedImages.isNotEmpty ||
           _addons.isNotEmpty;
     }
 
     // Check for changes in existing product
-    final product = widget.product!;
+    final product = _product!;
     final currentDesc = _descriptionController.text.trim();
     final effectiveDesc = currentDesc.isEmpty ? null : currentDesc;
 
@@ -3429,12 +3293,10 @@ class _AddEditProductScreenState extends State<AddEditProductScreen> {
         product.description != effectiveDesc ||
         product.price.toStringAsFixed(2) !=
             _formatPrice(_priceController.text.trim()) ||
-        product.stockQuantity.toString() != _stockController.text.trim() ||
         _primaryNewImage != null ||
         _pickedImages.isNotEmpty ||
         _attributesTouched ||
         product.sectionId != _selectedSectionId ||
-        product.isActive != _isActive ||
         addonsChanged;
   }
 }

@@ -449,13 +449,17 @@ class OrderProvider with ChangeNotifier {
 
       // جلب اسم المتجر (إذا توفر)
       String storeName = 'متجر';
+      bool notifyDeliveryOnCreation = false;
       try {
         final storeData = await _supabase
             .from('stores')
-            .select('name')
+            .select('name, fulfillment_type')
             .eq('id', order.storeId)
             .maybeSingle();
-        if (storeData != null) storeName = storeData['name'] ?? 'متجر';
+        if (storeData != null) {
+          storeName = storeData['name'] ?? 'متجر';
+          notifyDeliveryOnCreation = storeData['fulfillment_type'] == 'fbs';
+        }
       } catch (_) {}
 
       // إرسال إشعار للتاجر بالطلب الجديد
@@ -473,19 +477,22 @@ class OrderProvider with ChangeNotifier {
         totalAmount: order.totalAmount,
       );
 
-      // إرسال إشعار لمكتب التوصيل بالطلب الجديد (يرسل فوراً مع التاجر)
-      NotificationServiceEnhanced.instance.notifyCaptainsOfAvailableOrder(
-        orderId: newOrder.id,
-        storeName: storeName,
-        totalAmount: order.totalAmount,
-        deliveryFee: order.deliveryFee,
-      );
+      if (notifyDeliveryOnCreation) {
+        NotificationServiceEnhanced.instance.notifyCaptainsOfAvailableOrder(
+          orderId: newOrder.id,
+          storeName: storeName,
+          totalAmount: order.totalAmount,
+          deliveryFee: order.deliveryFee,
+        );
+      }
 
       return newOrder.id;
     } catch (e) {
       AppLogger.error('خطأ في إنشاء الطلب', e);
       final errorText = e.toString();
-      if (errorText.contains('STORE_CLOSED')) {
+      if (errorText.contains('RESTAURANT_ORDERS_PAUSED')) {
+        _setError('المطعم أوقف استقبال الطلبات مؤقتاً');
+      } else if (errorText.contains('STORE_CLOSED')) {
         _setError('المتجر مغلق مؤقتاً بسبب الرصيد أو الإعدادات');
       } else if (errorText.contains('INSUFFICIENT_STORE_WALLET')) {
         _setError('رصيد محفظة المتجر غير كافٍ لإتمام الطلب حالياً');

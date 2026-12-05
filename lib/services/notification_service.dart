@@ -2439,6 +2439,7 @@ class NotificationServiceEnhanced {
   Future<bool> notifyCaptainsOfAvailableOrder({
     required String orderId,
     required String storeName,
+    String? storeId,
     double? totalAmount,
     double? deliveryFee,
     String? area,
@@ -2450,11 +2451,13 @@ class NotificationServiceEnhanced {
       bool anySent = false;
 
       // جلب معلومات المتجر والعميل والمدينة لتصفية مكاتب التوصيل
-      final orderResponse = await _supabase
+      var orderQuery = _supabase
           .from('orders')
           .select('store_id, client_id, stores(city, governorate)')
-          .eq('id', orderId)
-          .maybeSingle();
+          .eq('id', orderId);
+      if (storeId != null) orderQuery = orderQuery.eq('store_id', storeId);
+      final orderResponse = await orderQuery.maybeSingle();
+      if (storeId != null && orderResponse == null) return false;
 
       String? storeCity;
       String? storeGov;

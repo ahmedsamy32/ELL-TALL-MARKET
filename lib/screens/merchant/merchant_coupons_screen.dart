@@ -62,11 +62,12 @@ class _MerchantCouponsScreenState extends State<MerchantCouponsScreen> {
           supabaseProvider.currentUserProfile != null) {
         await merchantProvider.fetchMerchantByProfileId(
           supabaseProvider.currentUserProfile!.id,
+          includeStatistics: false,
         );
       }
 
       final merchant = merchantProvider.selectedMerchant;
-      if (merchant == null) {
+      if (merchant == null || merchant.id != supabaseProvider.currentUser?.id) {
         if (!mounted) return;
         setState(() {
           _initError = 'لم يتم العثور على متجر مرتبط بالحساب الحالي.';

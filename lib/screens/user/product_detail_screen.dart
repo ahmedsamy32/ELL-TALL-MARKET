@@ -2408,7 +2408,7 @@ class _ProductDetailScreenState extends State<ProductDetailScreen> {
   Widget _buildBottomBar() {
     final theme = Theme.of(context);
     final isOutOfStock = !_product.isAvailable;
-    final isLowStock = _product.isAvailable && _product.stockQuantity < 10;
+    final isLowStock = !_product.isRestaurantItem && _product.isAvailable && _product.stockQuantity < 10;
     final canAddToCart =
         !_isLoadingOffers && !_isLoadingVariants && !isOutOfStock;
 
@@ -2558,7 +2558,7 @@ class _ProductDetailScreenState extends State<ProductDetailScreen> {
             ),
           ),
           _buildSelectorBtn(Icons.add, () {
-            if (_quantity < _product.stockQuantity) {
+            if (_product.isRestaurantItem || _quantity < _product.stockQuantity) {
               setState(() => _quantity++);
             }
           }),

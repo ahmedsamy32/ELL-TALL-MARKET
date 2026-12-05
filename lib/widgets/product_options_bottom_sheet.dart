@@ -389,7 +389,7 @@ class _ProductOptionsBottomSheetState extends State<ProductOptionsBottomSheet> {
       return;
     }
 
-    if (_matchedVariant != null &&
+    if (!widget.product.isRestaurantItem && _matchedVariant != null &&
         (_matchedVariant!.stockQuantity ?? 0) < _quantity) {
       setState(() {
         _showValidationError = true;
@@ -398,7 +398,7 @@ class _ProductOptionsBottomSheetState extends State<ProductOptionsBottomSheet> {
       return;
     }
 
-    if (widget.product.stockQuantity < _quantity) {
+    if (!widget.product.isRestaurantItem && widget.product.stockQuantity < _quantity) {
       setState(() {
         _showValidationError = true;
         _errorMessage = 'الكمية المطلوبة غير متاحة';

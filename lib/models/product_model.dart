@@ -761,6 +761,8 @@ class ProductModel with BaseModelMixin {
   final String name; // TEXT NOT NULL
   final String? barcode; // TEXT (الباركود)
   final String? warehouseCode;
+  final String? fulfillmentType;
+  final String reviewStatus;
   final String? storeName;
   final int availableSellerCount;
   final DateTime? marketplaceListedAt;
@@ -799,6 +801,8 @@ class ProductModel with BaseModelMixin {
     required this.name,
     this.barcode,
     this.warehouseCode,
+    this.fulfillmentType,
+    this.reviewStatus = 'approved',
     this.storeName,
     this.availableSellerCount = 1,
     this.marketplaceListedAt,
@@ -835,6 +839,8 @@ class ProductModel with BaseModelMixin {
       name: map['name'] as String,
       barcode: map['barcode'] as String?,
       warehouseCode: map['warehouse_code'] as String?,
+      fulfillmentType: ((map['stores'] ?? map['store']) as Map?)?['fulfillment_type'] as String?,
+      reviewStatus: map['review_status'] as String? ?? 'approved',
       storeName: (map['stores'] as Map?)?['name'] as String?,
       description: map['description'] as String?,
       price: double.parse(map['price'].toString()),
@@ -1030,6 +1036,8 @@ class ProductModel with BaseModelMixin {
       storeId: storeId ?? this.storeId,
       barcode: barcode,
       warehouseCode: warehouseCode,
+      fulfillmentType: fulfillmentType,
+      reviewStatus: reviewStatus,
       storeName: storeName,
       availableSellerCount: availableSellerCount ?? this.availableSellerCount,
       marketplaceListedAt: marketplaceListedAt ?? this.marketplaceListedAt,
@@ -1064,8 +1072,13 @@ class ProductModel with BaseModelMixin {
   // Backward compatibility - alias for stockQuantity
   int get stock => stockQuantity;
 
-  bool get isAvailable => inStock && stockQuantity > 0;
-  bool get isOutOfStock => !inStock || stockQuantity <= 0;
+  bool get hasWarehouseStock =>
+      stockQuantity > 0 ||
+      (variants?.any((variant) => (variant.stockQuantity ?? 0) > 0) ?? false);
+
+  bool get isRestaurantItem => fulfillmentType == 'restaurant';
+  bool get isAvailable => inStock && (isRestaurantItem || stockQuantity > 0);
+  bool get isOutOfStock => !isAvailable;
   bool get hasImage => imageUrl != null && imageUrl!.isNotEmpty;
   bool get hasMultipleImages => imageUrls != null && imageUrls!.isNotEmpty;
   bool get hasAnyImage => hasImage || hasMultipleImages;
@@ -1074,6 +1087,7 @@ class ProductModel with BaseModelMixin {
 
   String get stockStatus {
     if (!isActive) return 'غير متاح';
+    if (isRestaurantItem) return inStock ? 'متاح' : 'نفد اليوم';
     if (!inStock) return 'نفدت الكمية';
     if (stockQuantity > 10) return 'متوفر';
     if (stockQuantity > 0) return 'كمية محدودة';

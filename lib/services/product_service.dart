@@ -3,6 +3,7 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:uuid/uuid.dart';
 import '../core/logger.dart';
 import 'package:ell_tall_market/models/product_model.dart';
+import 'package:ell_tall_market/services/merchant_store_scope.dart';
 
 /// 🛍️ خدمة إدارة المنتجات المتقدمة (Product Management Service)
 ///
@@ -113,7 +114,10 @@ class ProductService {
   static Future<List<ProductModel>> getMarketplaceOffers(
     ProductModel product,
   ) async {
-    final offers = await _findMarketplaceOffers([product], null);
+    final source = product.fulfillmentType == null
+        ? await getProductById(product.id) ?? product
+        : product;
+    final offers = await _findMarketplaceOffers([source], null);
     return _groupOffers(offers.seeds, offers.products).single
       ..sort(_compareOffers);
   }
@@ -123,7 +127,7 @@ class ProductService {
   ) {
     var query = _supabase
         .from('products')
-        .select('*, stores!inner(name)')
+        .select('*, stores!inner(name, fulfillment_type)')
         .eq('is_active', true)
         .eq('stores.is_active', true);
     if (allowedStoreIds != null) {
@@ -147,6 +151,7 @@ class ProductService {
   static Iterable<({String column, String value})> _offerKeys(
     ProductModel product,
   ) sync* {
+    if (product.isRestaurantItem) return;
     final barcode = product.barcode;
     final warehouseCode = product.warehouseCode;
     if (barcode != null && barcode.trim().isNotEmpty) {
@@ -403,13 +408,21 @@ class ProductService {
   }
 
   // ===== جلب منتج حسب المعرف =====
-  static Future<ProductModel?> getProductById(String productId) async {
+  static Future<ProductModel?> getProductById(
+    String productId, {
+    MerchantStoreScope? merchantScope,
+  }) async {
     try {
-      final response = await _supabase
+      merchantScope?.check();
+      var query = _supabase
           .from('products')
           .select('*, categories(*), stores(*)')
-          .eq('id', productId)
-          .single();
+          .eq('id', productId);
+      if (merchantScope != null) {
+        query = query.eq('store_id', merchantScope.storeId);
+      }
+      final response = await query.single();
+      merchantScope?.check();
 
       return ProductModel.fromMap(response);
     } on PostgrestException catch (e) {
@@ -444,9 +457,24 @@ class ProductService {
 
 
   // ===== إضافة منتج جديد =====
-  static Future<ProductModel?> addProduct(ProductModel product) async {
+  static Future<ProductModel?> addProduct(
+    ProductModel product, {
+    MerchantStoreScope? merchantScope,
+    bool omitBarcode = false,
+  }) async {
     try {
+      merchantScope?.checkRestaurant(storeId: product.storeId);
       final productData = product.toDatabaseMap();
+      if (merchantScope != null) {
+        productData['is_active'] = merchantScope.isRestaurant;
+        productData['in_stock'] = merchantScope.isRestaurant && product.inStock;
+        productData['stock_quantity'] = 0;
+        final variants = productData['variants'] as List<Map<String, dynamic>>?;
+        for (final variant in variants ?? const <Map<String, dynamic>>[]) {
+          variant['stock_quantity'] = null;
+        }
+      }
+      if (omitBarcode) productData.remove('barcode');
       productData['created_at'] = DateTime.now().toIso8601String();
       productData['updated_at'] = DateTime.now().toIso8601String();
 
@@ -468,17 +496,27 @@ class ProductService {
   }
 
   // ===== تحديث منتج =====
-  static Future<ProductModel?> updateProduct(ProductModel product) async {
+  static Future<ProductModel?> updateProduct(
+    ProductModel product, {
+    MerchantStoreScope? merchantScope,
+  }) async {
     try {
+      merchantScope?.checkRestaurant(storeId: product.storeId);
       final productData = product.toDatabaseMap();
       productData['updated_at'] = DateTime.now().toIso8601String();
+      if (merchantScope != null) {
+        const editableColumns = {
+          'category_id', 'section_id', 'name', 'description', 'price',
+          'image_url', 'image_urls', 'custom_fields', 'addons', 'updated_at',
+        };
+        productData.removeWhere((column, _) => !editableColumns.contains(column));
+      }
 
-      final response = await _supabase
-          .from('products')
-          .update(productData)
-          .eq('id', product.id)
-          .select('*, categories(*), stores(*)')
-          .single();
+      var query = _supabase.from('products').update(productData).eq('id', product.id);
+      if (merchantScope != null) {
+        query = query.eq('store_id', merchantScope.storeId);
+      }
+      final response = await query.select('*, categories(*), stores(*)').single();
 
       AppLogger.info('تم تحديث المنتج: ${response['name']}');
       return ProductModel.fromMap(response);
@@ -492,25 +530,31 @@ class ProductService {
   }
 
   // ===== حذف منتج =====
-  static Future<bool> deleteProduct(String productId) async {
+  static Future<bool> deleteProduct(
+    String productId, {
+    MerchantStoreScope? merchantScope,
+  }) async {
     try {
-      // التحقق من عدم وجود طلبات على المنتج
-      final orderItems = await _supabase
-          .from('order_items')
-          .select('id')
-          .eq('product_id', productId);
+      merchantScope?.checkRestaurant();
+      final items = _supabase.from('order_items');
+      final linkedOrders = merchantScope == null
+          ? items.select('id').eq('product_id', productId)
+          : items.select('id, orders!inner(store_id)')
+              .eq('product_id', productId)
+              .eq('orders.store_id', merchantScope.storeId);
+      final orderItems = await linkedOrders.limit(1);
+      merchantScope?.check();
 
       if (orderItems.isNotEmpty) {
         AppLogger.error('لا يمكن حذف المنتج لأنه مرتبط بطلبات', null);
         throw Exception('لا يمكن حذف المنتج لأنه مرتبط بطلبات');
       }
 
-      final deleted = await _supabase
-          .from('products')
-          .delete()
-          .eq('id', productId)
-          .select('id')
-          .maybeSingle();
+      var query = _supabase.from('products').delete().eq('id', productId);
+      if (merchantScope != null) {
+        query = query.eq('store_id', merchantScope.storeId);
+      }
+      final deleted = await query.select('id').maybeSingle();
 
       if (deleted == null) {
         // إما أن المنتج غير موجود أو ليس لديك صلاحية الحذف
@@ -624,8 +668,12 @@ class ProductService {
   // ===== نسخ منتج =====
   /// Creates a duplicate of an existing product with a new ID
   /// Appends "(نسخة)" to the name and resets sales data
-  static Future<ProductModel?> duplicateProduct(ProductModel product) async {
+  static Future<ProductModel?> duplicateProduct(
+    ProductModel product, {
+    MerchantStoreScope? merchantScope,
+  }) async {
     try {
+      merchantScope?.checkRestaurant(storeId: product.storeId);
       // Create a copy of the product with modifications
       final now = DateTime.now();
       final duplicatedProduct = product.copyWith(
@@ -639,7 +687,11 @@ class ProductService {
       );
 
       // Use addProduct to insert the duplicated product
-      final result = await addProduct(duplicatedProduct);
+      final result = await addProduct(
+        duplicatedProduct,
+        merchantScope: merchantScope,
+        omitBarcode: merchantScope != null,
+      );
 
       if (result != null) {
         AppLogger.info('تم نسخ المنتج: ${product.name} → ${result.name}');
@@ -1202,10 +1254,11 @@ class ProductService {
     required ProductModel product,
     List<Uint8List>? images,
     List<String>? imageNames,
+    MerchantStoreScope? merchantScope,
   }) async {
     try {
       // إضافة المنتج أولاً
-      final createdProduct = await addProduct(product);
+      final createdProduct = await addProduct(product, merchantScope: merchantScope);
       if (createdProduct == null) return null;
 
       // رفع الصور إن وجدت
@@ -1223,7 +1276,7 @@ class ProductService {
             imageUrl: uploadedUrls.first, // الصورة الأولى = الرئيسية
             imageUrls: uploadedUrls, // جميع الصور (بما فيها الرئيسية)
           );
-          return await updateProduct(updatedProduct);
+          return await updateProduct(updatedProduct, merchantScope: merchantScope);
         }
       }
 
@@ -1299,8 +1352,8 @@ class ProductService {
       final product = await getProductById(productId);
       if (product == null || product.isActive != true) return false;
 
-      final stockQuantity = product.stock;
-      return stockQuantity >= requestedQuantity;
+      return product.isAvailable &&
+          (product.isRestaurantItem || product.stockQuantity >= requestedQuantity);
     } catch (e) {
       AppLogger.error('خطأ في التحقق من توفر المنتج', e);
       return false;
@@ -1795,16 +1848,22 @@ class ProductService {
   /// حفظ مجموعات المتغيرات للمنتج
   static Future<void> saveProductVariantGroups(
     String productId,
-    List<ProductVariantGroup> variantGroups,
-  ) async {
+    List<ProductVariantGroup> variantGroups, {
+    MerchantStoreScope? merchantScope,
+  }) async {
     try {
-      await _supabase
+      merchantScope?.checkRestaurant();
+      var query = _supabase
           .from('products')
           .update({
             'variant_groups': variantGroups.map((e) => e.toJson()).toList(),
             'updated_at': DateTime.now().toIso8601String(),
           })
           .eq('id', productId);
+      if (merchantScope != null) {
+        query = query.eq('store_id', merchantScope.storeId);
+      }
+      await query.select('id').single();
 
       AppLogger.info(
         'تم حفظ ${variantGroups.length} مجموعة متغيرات للمنتج $productId في جدول المنتجات',
@@ -1824,16 +1883,22 @@ class ProductService {
   /// حفظ المتغيرات للمنتج
   static Future<void> saveProductVariants(
     String productId,
-    List<ProductVariant> variants,
-  ) async {
+    List<ProductVariant> variants, {
+    MerchantStoreScope? merchantScope,
+  }) async {
     try {
-      await _supabase
+      merchantScope?.checkRestaurant();
+      var query = _supabase
           .from('products')
           .update({
             'variants': variants.map((e) => e.toJson()).toList(),
             'updated_at': DateTime.now().toIso8601String(),
           })
           .eq('id', productId);
+      if (merchantScope != null) {
+        query = query.eq('store_id', merchantScope.storeId);
+      }
+      await query.select('id').single();
 
       AppLogger.info(
         'تم حفظ ${variants.length} متغير للمنتج $productId في جدول المنتجات',

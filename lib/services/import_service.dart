@@ -5,6 +5,7 @@ import 'package:uuid/uuid.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import '../models/product_model.dart';
 import '../services/product_service.dart';
+import 'merchant_store_scope.dart';
 import '../core/logger.dart';
 
 
@@ -118,19 +119,6 @@ class ImportService {
     // Optional Fields
     mappedData['description'] = getValue('description')?.toString().trim();
 
-    final stockStr = getValue('stock_quantity')?.toString().trim();
-    if (stockStr != null && stockStr.isNotEmpty) {
-      final stock = int.tryParse(stockStr);
-      if (stock == null) {
-        warnings.add('تنسيق الكمية غير صحيح، سيتم تعيينها كـ 0');
-        mappedData['stock_quantity'] = 0;
-      } else {
-        mappedData['stock_quantity'] = stock;
-      }
-    } else {
-      mappedData['stock_quantity'] = 0;
-    }
-
     // Extract section name
     mappedData['section_name'] = getValue('section_name')?.toString().trim();
 
@@ -184,14 +172,10 @@ class ImportService {
         final detailsStr = pair.length > 1 ? pair.sublist(1).join(':').trim() : '';
 
         double? price;
-        int? stock;
         if (detailsStr.isNotEmpty) {
           if (detailsStr.contains('/')) {
             final subParts = detailsStr.split('/');
             price = double.tryParse(subParts[0].trim());
-            if (subParts.length > 1) {
-              stock = int.tryParse(subParts[1].trim());
-            }
           } else {
             price = double.tryParse(detailsStr);
           }
@@ -264,7 +248,6 @@ class ImportService {
           'selected_options': selectedOptionsForVariant,
           'sku': '',
           'price': price,
-          'stock_quantity': stock,
           'is_active': true,
           'created_at': now,
         });
@@ -315,6 +298,8 @@ class ImportService {
     String? sectionId,
     String? categoryId,
   }) async {
+    final scope = await MerchantStoreScope.require(storeId: storeId);
+    scope.checkRestaurant();
     int importedCount = 0;
     List<String> failedReasons = [];
 
@@ -394,7 +379,8 @@ class ImportService {
           name: data['name'],
           description: data['description'],
           price: data['price'],
-          stockQuantity: data['stock_quantity'],
+          inStock: scope.isRestaurant,
+          isActive: scope.isRestaurant,
           imageUrl: null, // No image from Excel
           customFields: Map<String, String>.from(data['customFields'] ?? {}),
           variantGroups: (data['variantGroups'] as List)
@@ -408,11 +394,10 @@ class ImportService {
           addons: (data['addons'] as List?)
               ?.map((e) => ProductAddon.fromMap(e as Map<String, dynamic>))
               .toList(),
-          isActive: false, // Set to false by default as requested
           createdAt: DateTime.now(),
         );
 
-        final result = await ProductService.addProduct(product);
+        final result = await ProductService.addProduct(product, merchantScope: scope);
         if (result != null) {
           importedCount++;
         } else {
@@ -443,7 +428,6 @@ class ImportService {
       final headers = [
         'الاسم',
         'السعر',
-        'المخزون',
         'الوصف',
         'القسم',
         'المواصفات الفنية',
@@ -463,11 +447,10 @@ class ImportService {
       final sample1 = [
         'تيشيرت قطن عصري',
         '250.0',
-        '50',
         'تيشيرت عالي الجودة متوفر بألوان ومقاسات مختلفة',
         'ملابس رجالي',
         'الخامة: قطن 100%, بلد المنشأ: مصر',
-        'أحمر-S: 250/10, أحمر-M: 260/15, أزرق-S: 270/8, أسود-XL: 290/5', // الخصائص
+        'أحمر-S: 250, أحمر-M: 260, أزرق-S: 270, أسود-XL: 290', // الخصائص
         'علبة هدايا: 15', // الاضافات
       ];
       for (var i = 0; i < sample1.length; i++) {
@@ -481,11 +464,10 @@ class ImportService {
       final sample2 = [
         'وجبة برجر عائلي',
         '180.0',
-        '100',
         'برجر مشوي على الفحم مع خضروات طازجة وصوص خاص',
         'وجبات سريعة',
         'المكونات: لحم بقري بلدي, المصنع: مطبخنا الرئيسي',
-        'صغير: 150/20, وسط: 180/30, كبير: 210/50', // الخصائص
+        'صغير: 150, وسط: 180, كبير: 210', // الخصائص
         'بطاطس: 15, كولا: 10', // الاضافات
       ];
       for (var i = 0; i < sample2.length; i++) {

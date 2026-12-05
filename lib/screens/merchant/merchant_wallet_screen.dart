@@ -10,6 +10,7 @@ import 'package:ell_tall_market/models/financial_model.dart';
 import 'package:ell_tall_market/models/store_model.dart' hide BaseModelMixin;
 import 'package:ell_tall_market/services/store_service.dart';
 import 'package:ell_tall_market/services/store_wallet_service.dart';
+import 'package:ell_tall_market/services/merchant_store_scope.dart';
 import 'package:ell_tall_market/services/permission_service.dart';
 import 'package:intl/intl.dart' as intl;
 import 'package:syncfusion_flutter_charts/charts.dart';
@@ -102,24 +103,23 @@ class _MerchantWalletScreenState extends State<MerchantWalletScreen>
       );
 
       // Fetch merchant by profile ID
-      await merchantProvider.fetchMerchantByProfileId(currentProfile.id);
+      await merchantProvider.fetchMerchantByProfileId(currentProfile.id, includeStatistics: false);
       final merchant = merchantProvider.selectedMerchant;
 
       if (merchant == null) {
         throw Exception('لم يتم العثور على بيانات التاجر');
       }
 
+      final scope = await MerchantStoreScope.require(storeId: _selectedStore?.id);
+      if (merchant.id != Supabase.instance.client.auth.currentUser?.id) {
+        throw StateError('هذا الحساب غير مصرح له بعرض المحفظة.');
+      }
       final stores = await StoreService.getMerchantStores(merchant.id);
       if (stores.isEmpty) {
         throw Exception('لا توجد متاجر مرتبطة بهذا التاجر');
       }
 
-      final selectedStore = _selectedStore == null
-          ? stores.first
-          : stores.firstWhere(
-              (store) => store.id == _selectedStore!.id,
-              orElse: () => stores.first,
-            );
+      final selectedStore = scope.store;
 
       _currentStoreId = selectedStore.id;
 
@@ -195,6 +195,7 @@ class _MerchantWalletScreenState extends State<MerchantWalletScreen>
         _currentStoreId!,
       );
 
+      scope.check();
       _transactionTypeCodes.clear();
       final transactions = <FinancialTransactionModel>[];
 

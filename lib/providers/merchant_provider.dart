@@ -185,7 +185,7 @@ class MerchantProvider with ChangeNotifier {
   }
 
   /// جلب تاجر بواسطة معرف البروفايل
-  Future<void> fetchMerchantByProfileId(String profileId) async {
+  Future<void> fetchMerchantByProfileId(String profileId, {bool includeStatistics = true}) async {
     _setLoading(true);
     try {
       _selectedMerchant = await MerchantService.getMerchantByProfileId(
@@ -193,7 +193,7 @@ class MerchantProvider with ChangeNotifier {
       );
 
       if (_selectedMerchant != null) {
-        await fetchMerchantStatistics(_selectedMerchant!.id);
+        if (includeStatistics) await fetchMerchantStatistics(_selectedMerchant!.id);
         _setError(null);
       } else {
         _setError('لم يتم العثور على تاجر لهذا البروفايل');

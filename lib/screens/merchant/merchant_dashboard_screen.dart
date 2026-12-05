@@ -1,10 +1,10 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:ell_tall_market/providers/locale_provider.dart';
 import 'package:ell_tall_market/providers/supabase_provider.dart';
-import 'package:ell_tall_market/providers/product_provider.dart';
-import 'package:ell_tall_market/providers/order_provider.dart';
 import 'package:ell_tall_market/providers/merchant_provider.dart';
 import 'package:ell_tall_market/providers/notification_provider.dart';
 import 'package:ell_tall_market/services/notification_service.dart';
@@ -12,9 +12,10 @@ import 'package:ell_tall_market/services/store_wallet_service.dart';
 import 'package:ell_tall_market/models/order_model.dart';
 import 'package:ell_tall_market/models/store_model.dart';
 import 'package:ell_tall_market/models/merchant_model.dart';
-import 'package:ell_tall_market/services/store_service.dart';
+import 'package:ell_tall_market/services/merchant_store_scope.dart';
 import 'package:ell_tall_market/utils/app_routes.dart';
 import 'package:ell_tall_market/screens/merchant/merchant_products_screen.dart';
+import 'package:ell_tall_market/screens/merchant/restaurant_menu_screen.dart';
 import 'package:ell_tall_market/screens/merchant/merchant_orders_screen.dart';
 import 'package:ell_tall_market/screens/merchant/merchant_settings_screen.dart';
 import 'package:ell_tall_market/screens/merchant/merchant_coupons_screen.dart';
@@ -24,7 +25,9 @@ import 'package:ell_tall_market/core/logger.dart';
 import 'package:ell_tall_market/widgets/app_shimmer.dart';
 import 'package:ell_tall_market/models/notification_model.dart';
 import 'package:ell_tall_market/utils/app_colors.dart';
+import 'package:ell_tall_market/utils/helpers.dart';
 import 'package:ell_tall_market/utils/responsive_helper.dart';
+import 'package:ell_tall_market/widgets/safe_network_image.dart';
 
 class MerchantDashboardScreen extends StatefulWidget {
   const MerchantDashboardScreen({super.key});
@@ -44,9 +47,24 @@ class _MerchantDashboardScreenState extends State<MerchantDashboardScreen> {
 
   String? _currentUserId; // لتتبع المستخدم الحالي
   double? _walletBalance;
-  bool _isWalletLoading = false;
+  int _walletRequest = 0;
   int _freeTrialMonths = 2;
   bool _isActivatingTrial = false;
+  MerchantDashboardSummary? _summary;
+  WarehouseReport? _warehouseReport;
+  List<WarehouseStockAlert>? _warehouseAlerts;
+  List<MerchantSoldItem>? _warehouseRecentSales;
+  ({String? tier, String? status, DateTime? expiresAt, bool trialUsed})?
+      _warehouseSubscription;
+  int _warehouseHomeRequest = 0;
+  MerchantStoreScope? _scope;
+  RealtimeChannel? _storeChannel;
+  int _storeSubscription = 0;
+
+  bool get _isRestaurant => _scope?.isRestaurant == true;
+  String get _productsTabLabel => _isRestaurant ? 'قائمة المطعم' : 'مخزون المستودع';
+  String get _ordersTabLabel => _isRestaurant ? 'طلبات المطبخ' : 'الأصناف المباعة';
+  List<OrderModel> _recentOrders = [];
 
   @override
   void initState() {
@@ -84,16 +102,17 @@ class _MerchantDashboardScreenState extends State<MerchantDashboardScreen> {
           context,
           listen: false,
         );
-        final productProvider = Provider.of<ProductProvider>(
-          context,
-          listen: false,
-        );
-
         merchantProvider.clearData();
-        productProvider.clearProducts();
       }
       _storeId = null;
       _store = null;
+      _stopWatchingStore();
+      _scope = null;
+      _selectedIndex = 0;
+      _summary = null;
+      _recentOrders = [];
+      _clearWarehouseHome();
+      _walletBalance = null;
       _currentUserId = currentUserId;
       _isInitialized = false;
 
@@ -108,214 +127,193 @@ class _MerchantDashboardScreenState extends State<MerchantDashboardScreen> {
   }
 
   Future<void> _loadData({bool force = false}) async {
-    // منع التحميل المتكرر
-    if (_isLoadingData) {
-      return;
-    }
-    if (_isInitialized && !force) {
-      AppLogger.info('✅ البيانات محملة بالفعل');
-      return;
-    }
+    if (_isLoadingData || (_isInitialized && !force) || !mounted) return;
+    final auth = context.read<SupabaseProvider>();
+    final userId = auth.currentUser?.id;
+    if (userId == null) return;
 
     _isLoadingData = true;
-
-    AppLogger.info('🔄 بدء تحميل بيانات الداشبورد...');
-
-    final authProvider = Provider.of<SupabaseProvider>(context, listen: false);
-    final productProvider = Provider.of<ProductProvider>(
-      context,
-      listen: false,
-    );
-    final orderProvider = Provider.of<OrderProvider>(context, listen: false);
-    final merchantProvider = Provider.of<MerchantProvider>(
-      context,
-      listen: false,
-    );
-
-    // Load merchant data first if not already loaded
     try {
-      if (authProvider.isLoggedIn && authProvider.currentUser != null) {
-        // تأمين profileId حتى لو كان المزوّد لم يحمّله بعد
-        String? profileId = authProvider.currentUserProfile?.id;
+      final merchantProvider = context.read<MerchantProvider>();
+      if (merchantProvider.selectedMerchant?.id != userId) {
+        await merchantProvider.fetchMerchantByProfileId(userId, includeStatistics: false);
+      }
+      if (!mounted || auth.currentUser?.id != userId) return;
 
-        if (profileId == null) {
-          AppLogger.info('⏳ لم يتم تحميل profileId بعد');
-          return;
-        }
+      final scope = await MerchantStoreScope.resolve();
+      if (!mounted || auth.currentUser?.id != userId) return;
+      if (scope == null) {
+        _stopWatchingStore();
+        setState(() {
+          _scope = null;
+          _store = null;
+          _storeId = null;
+          _selectedIndex = 0;
+          _summary = null;
+          _recentOrders = [];
+          _walletBalance = null;
+          _clearWarehouseHome();
+          _isInitialized = true;
+        });
+        return;
+      }
 
-        if (merchantProvider.selectedMerchant == null &&
-            !merchantProvider.isLoading) {
-          AppLogger.info('📦 جاري جلب بيانات التاجر عبر profileId...');
-          await merchantProvider.fetchMerchantByProfileId(profileId);
-        }
-
-        final merchant = merchantProvider.selectedMerchant;
-
-        if (merchant != null) {
-          AppLogger.info('✅ تم جلب بيانات التاجر: ${merchant.businessName}');
-
-          // Fetch free trial setting
-          try {
-            final settingRow = await Supabase.instance.client
-                .from('settings')
-                .select('setting_value')
-                .eq('setting_key', 'merchant_free_trial_months')
-                .maybeSingle();
-            if (settingRow != null) {
-              final val = int.tryParse(settingRow['setting_value'].toString());
-              if (val != null && mounted) {
-                setState(() {
-                  _freeTrialMonths = val;
-                });
-              }
-            }
-          } catch (e) {
-            AppLogger.warning('⚠️ فشل جلب إعدادات الفترة المجانية: $e');
-          }
-
-          final statsCount =
-              merchantProvider.selectedMerchantStats?['total_products'];
-          if (statsCount is int) {
-            productProvider.preloadStoreProductCount(statsCount);
-          }
-
-          final storeId = await _ensureStoreId(merchantProvider);
-
-          if (storeId != null) {
-            AppLogger.info('🏪 معرف المتجر: $storeId');
-
-            await _loadWalletBalance(storeId);
-
-            // جلب تفاصيل المتجر بالكامل لحالة الفتح/الإغلاق
-            try {
-              final store = await StoreService.getStoreByMerchantIdV2(merchant.id);
-              if (mounted) {
-                setState(() {
-                  _store = store;
-                });
-              }
-            } catch (e) {
-              AppLogger.warning('⚠️ فشل تحميل تفاصيل المتجر: $e');
-            }
-
-            // تحميل عداد المنتجات فقط (للإحصائيات في الداشبورد)
-            // تحميل القائمة الكاملة للمنتجات يتم في MerchantProductsScreen
-            AppLogger.info('📊 جاري جلب عدد المنتجات...');
-            await productProvider.fetchStoreProductCount(storeId);
-            AppLogger.info(
-              '✅ عدد المنتجات: ${productProvider.storeProductCount}',
-            );
-
-            if (!orderProvider.isLoading) {
-              AppLogger.info('📦 جاري جلب الطلبات...');
-              await orderProvider.fetchStoreOrders(storeId);
-              await orderProvider.subscribeToStoreOrders(storeId);
-              AppLogger.info('✅ عدد الطلبات: ${orderProvider.orders.length}');
-            }
-
-            // جلب الإشعارات للتاجر
-            if (mounted) {
-              final notificationProvider = Provider.of<NotificationProvider>(
-                context,
-                listen: false,
-              );
-              // استخدام loadStoreNotifications بدلاً من loadUserNotifications
-              // لأن إشعارات التاجر محفوظة بـ store_id وليس merchant_id
-              await notificationProvider.loadStoreNotifications(storeId);
-              AppLogger.info('✅ تم تحميل إشعارات المتجر');
-
-              // تسجيل device token للمتجر (لاستقبال إشعارات الطلبات)
-              try {
-                await NotificationServiceEnhanced.instance
-                    .saveDeviceTokenForStore(storeId);
-                AppLogger.info('✅ تم تسجيل device token للمتجر');
-              } catch (e) {
-                AppLogger.warning('⚠️ فشل تسجيل device token للمتجر', e);
-              }
-            }
-          } else {
-            AppLogger.warning('⚠️ لم يتم العثور على معرف المتجر');
-          }
-        } else {
-          // محاولة احتياطية مباشرة عبر جدول merchants
-          try {
-            final mRow = await Supabase.instance.client
-                .from('merchants')
-                .select('id')
-                .eq('id', profileId)
-                .maybeSingle();
-            final mid = mRow?['id'] as String?;
-            if (mid != null) {
-              AppLogger.info('🪪 Fallback merchant id: $mid');
-              await merchantProvider.fetchMerchantById(mid);
-            } else {
-              AppLogger.info('ℹ️ لم يتم العثور على صف تاجر احتياطي');
-            }
-          } on PostgrestException catch (e) {
-            AppLogger.error('⛔ PostgREST ${e.code}: ${e.message}', e);
-          } catch (e) {
-            AppLogger.error('❌ فشل محاولة العثور على التاجر احتياطياً', e);
-          }
-
-          if (merchantProvider.selectedMerchant == null) {
-            AppLogger.warning('⚠️ لم يتم العثور على بيانات التاجر');
-          }
-        }
-
-        // تم التحميل بنجاح
-        if (mounted) {
-          setState(() {
-            _isInitialized = true;
+      final notificationProvider = context.read<NotificationProvider>();
+      final setting = await Supabase.instance.client
+          .from('settings')
+          .select('setting_value')
+          .eq('setting_key', 'merchant_free_trial_months')
+          .maybeSingle()
+          .catchError((Object error) {
+            AppLogger.warning('تعذر تحميل إعداد الفترة المجانية: $error');
+            return null;
           });
-          AppLogger.info('✅ تم تحميل الداشبورد بنجاح');
+      if (!mounted || !scope.isCurrent) return;
+
+      setState(() {
+        if (_scope?.storeId != scope.storeId ||
+            _scope?.usesFoodDashboard != scope.usesFoodDashboard) {
+          _clearWarehouseHome();
+          _walletBalance = null;
+          _summary = null;
+          _recentOrders = [];
         }
-      } else {
-        AppLogger.warning('⚠️ المستخدم غير مسجل دخول');
+        _scope = scope;
+        _storeId = scope.storeId;
+        _store = scope.store;
+        _freeTrialMonths = int.tryParse(setting?['setting_value'].toString() ?? '') ?? _freeTrialMonths;
+      });
+
+      _watchStore(scope);
+      final summaryFuture = scope.usesFoodDashboard
+          ? _readHomeSection(scope.fetchSummary, 'ملخص المتجر')
+          : null;
+      final ordersFuture = scope.usesFoodDashboard
+          ? _readHomeSection(() => scope.fetchOrders(limit: 5), 'الطلبات الأخيرة')
+          : null;
+      final warehouseFuture = scope.usesFoodDashboard
+          ? null
+          : _loadWarehouseHome(scope);
+      final walletFuture = _loadWalletBalance(scope);
+      final summary = await summaryFuture;
+      final orders = await ordersFuture;
+      await warehouseFuture;
+      await walletFuture;
+      if (!mounted || _scope != scope || !scope.isCurrent) return;
+
+      setState(() {
+        _summary = summary;
+        _recentOrders = orders ?? [];
+        _isInitialized = true;
+      });
+
+      await notificationProvider.loadStoreNotifications(scope.storeId);
+      if (scope.isCurrent) {
+        await NotificationServiceEnhanced.instance.saveDeviceTokenForStore(scope.storeId);
+      }
+    } catch (error) {
+      AppLogger.error('تعذر تحميل لوحة التاجر', error);
+      if (mounted && auth.currentUser?.id == userId) {
+        setState(() => _isInitialized = true);
       }
     } finally {
       _isLoadingData = false;
+      if (mounted && auth.currentUser?.id != null && auth.currentUser?.id != userId) {
+        Future.microtask(_loadData);
+      }
     }
   }
 
-  Future<void> _loadWalletBalance(String storeId) async {
-    if (_isWalletLoading) return;
-    _isWalletLoading = true;
+  Future<void> _loadWalletBalance(MerchantStoreScope scope) async {
+    final request = ++_walletRequest;
 
     try {
-      final wallet = await StoreWalletService.getOrCreateWallet(storeId);
+      scope.check();
+      final wallet = scope.usesFoodDashboard
+          ? await StoreWalletService.getOrCreateWallet(scope.storeId)
+          : await Supabase.instance.client
+                .from('store_wallets')
+                .select('balance')
+                .eq('store_id', scope.storeId)
+                .maybeSingle();
       final balance = (wallet?['balance'] as num?)?.toDouble();
-      if (mounted) {
-        setState(() => _walletBalance = balance ?? 0.0);
+      if (mounted && request == _walletRequest &&
+          _scope == scope && scope.isCurrent) {
+        setState(() {
+          _walletBalance = scope.usesFoodDashboard ? balance ?? 0.0 : balance;
+        });
       }
     } catch (e) {
       AppLogger.warning('⚠️ فشل تحميل رصيد المحفظة', e);
-    } finally {
-      _isWalletLoading = false;
     }
   }
 
-  Future<String?> _ensureStoreId(MerchantProvider merchantProvider) async {
-    if (_storeId != null) return _storeId;
-    final merchant = merchantProvider.selectedMerchant;
-    if (merchant == null) return null;
+  void _clearWarehouseHome() {
+    _warehouseHomeRequest++;
+    _warehouseReport = null;
+    _warehouseAlerts = null;
+    _warehouseRecentSales = null;
+    _warehouseSubscription = null;
+  }
 
+  Future<T?> _readHomeSection<T>(
+    Future<T> Function() read,
+    String section,
+  ) async {
     try {
-      final storeResponse = await Supabase.instance.client
-          .from('stores')
-          .select('id')
-          .eq('merchant_id', merchant.id)
-          .maybeSingle();
-
-      if (storeResponse != null) {
-        _storeId = storeResponse['id'] as String?;
-      }
-    } on PostgrestException catch (e) {
-      AppLogger.error('⛔ PostgREST ${e.code}: ${e.message}', e);
-    } catch (e) {
-      AppLogger.error('❌ خطأ في جلب معرف المتجر', e);
+      return await read();
+    } catch (error) {
+      AppLogger.error('تعذر تحميل $section', error);
+      return null;
     }
+  }
 
-    return _storeId;
+  Future<void> _loadWarehouseHome(MerchantStoreScope scope) async {
+    final request = ++_warehouseHomeRequest;
+    final (report, alerts, recent, subscription) = await (
+      _readHomeSection(
+        () => scope.fetchWarehouseReport(WarehouseReportPeriod.all),
+        'مؤشرات المستودع',
+      ),
+      _readHomeSection(scope.fetchWarehouseStockAlerts, 'تنبيهات المخزون'),
+      _readHomeSection(scope.fetchRecentWarehouseSales, 'الأصناف المباعة مؤخرًا'),
+      _readHomeSection(() => _loadWarehouseSubscription(scope), 'بيانات الاشتراك'),
+    ).wait;
+    if (!mounted || request != _warehouseHomeRequest ||
+        _scope != scope || !scope.isCurrent) {
+      return;
+    }
+    setState(() {
+      _warehouseReport = report;
+      _warehouseAlerts = alerts;
+      _warehouseRecentSales = recent;
+      _warehouseSubscription = subscription;
+    });
+  }
+
+  Future<({String? tier, String? status, DateTime? expiresAt, bool trialUsed})>
+  _loadWarehouseSubscription(MerchantStoreScope scope) async {
+    scope.check();
+    final row = await Supabase.instance.client
+        .from('merchants')
+        .select('status, package_expiry_date, trial_used, subscription_tiers(name)')
+        .eq('id', scope.store.merchantId)
+        .maybeSingle();
+    scope.check();
+    final tier = row?['subscription_tiers'] as Map?;
+    return (
+      tier: tier?['name'] as String?,
+      status: row?['status'] as String?,
+      expiresAt: DateTime.tryParse(row?['package_expiry_date']?.toString() ?? ''),
+      trialUsed: row?['trial_used'] == true,
+    );
+  }
+
+  Future<String?> _ensureStoreId(MerchantProvider merchantProvider) async {
+    final userId = Supabase.instance.client.auth.currentUser?.id;
+    if (userId == null || merchantProvider.selectedMerchant?.id != userId) return null;
+    final scope = await MerchantStoreScope.resolve(storeId: _storeId);
+    return scope?.storeId;
   }
 
   @override
@@ -347,11 +345,16 @@ class _MerchantDashboardScreenState extends State<MerchantDashboardScreen> {
           appBar: AppBar(
             automaticallyImplyLeading: !isWide,
             title: Text(
-              merchantProvider.selectedMerchant?.storeName ??
-                  'لوحة تحكم المتجر',
+              _store?.name ?? merchantProvider.selectedMerchant?.storeName ?? 'لوحة تحكم المتجر',
             ),
             centerTitle: true,
             elevation: 0,
+            bottom: _isRestaurant &&
+                    _scope?.isCurrent == true &&
+                    _selectedIndex != 1 &&
+                    _selectedIndex != 2
+                ? PreferredSize(preferredSize: const Size.fromHeight(60), child: _buildKitchenStatusToggle())
+                : null,
             actions: [
               // زر العودة للرئيسية
               IconButton(
@@ -616,39 +619,11 @@ class _MerchantDashboardScreenState extends State<MerchantDashboardScreen> {
                 )
               : _buildMerchantBody(),
           bottomNavigationBar: !isWide
-              ? NavigationBar(
+              ? MerchantDashboardNavigationBar(
+                  isRestaurant: _isRestaurant,
                   selectedIndex: _selectedIndex,
-                  onDestinationSelected: (index) {
-                    setState(() => _selectedIndex = index);
-                    // كل صفحة تحمّل بياناتها بشكل مستقل في initState/didChangeDependencies
-                  },
-                  destinations: const [
-                    NavigationDestination(
-                      icon: Icon(Icons.dashboard_outlined),
-                      selectedIcon: Icon(Icons.dashboard),
-                      label: 'الرئيسية',
-                    ),
-                    NavigationDestination(
-                      icon: Icon(Icons.inventory_2_outlined),
-                      selectedIcon: Icon(Icons.inventory_2),
-                      label: 'المنتجات',
-                    ),
-                    NavigationDestination(
-                      icon: Icon(Icons.shopping_cart_outlined),
-                      selectedIcon: Icon(Icons.shopping_cart),
-                      label: 'الطلبات',
-                    ),
-                    NavigationDestination(
-                      icon: Icon(Icons.bar_chart_outlined),
-                      selectedIcon: Icon(Icons.bar_chart),
-                      label: 'التقارير',
-                    ),
-                    NavigationDestination(
-                      icon: Icon(Icons.settings_outlined),
-                      selectedIcon: Icon(Icons.settings),
-                      label: 'الإعدادات',
-                    ),
-                  ],
+                  onDestinationSelected:
+                      _scope?.isCurrent == true ? _selectTab : null,
                 )
               : null,
         ),
@@ -657,6 +632,10 @@ class _MerchantDashboardScreenState extends State<MerchantDashboardScreen> {
   }
 
   Widget _buildMerchantBody() {
+    final scope = _scope;
+    if (scope == null || !scope.isCurrent) return _buildDashboardHome();
+    final viewKey = '${scope.storeId}:${scope.store.fulfillmentType}:'
+        '${scope.usesFoodDashboard}';
     return ResponsiveCenter(
       maxWidth: 1000,
       child: SafeArea(
@@ -664,10 +643,29 @@ class _MerchantDashboardScreenState extends State<MerchantDashboardScreen> {
           index: _selectedIndex,
           children: [
             _buildDashboardHome(),
-            const MerchantProductsScreen(),
-            const MerchantOrdersScreen(),
-            const MerchantReportsScreen(),
-            const MerchantSettingsScreen(),
+            if (scope.isRestaurant)
+              RestaurantMenuScreen(
+                key: ValueKey('menu:$viewKey'),
+                scope: scope,
+                isAcceptingOrders: (_store ?? scope.store).isAcceptingOrders,
+                isUpdatingStore: _isLoadingStatus,
+                onToggleAcceptingOrders: _toggleKitchenStatus,
+              )
+            else
+              MerchantProductsScreen(
+                key: ValueKey('inventory:$viewKey'),
+                scope: scope,
+              ),
+            MerchantOrdersScreen(
+              key: ValueKey('orders:$viewKey'),
+              scope: scope,
+              onKitchenOrderChanged: _refreshStoreSummary,
+              isAcceptingOrders: (_store ?? scope.store).isAcceptingOrders,
+              isUpdatingStore: _isLoadingStatus,
+              onToggleAcceptingOrders: _toggleKitchenStatus,
+            ),
+            MerchantReportsScreen(key: ValueKey('reports:$viewKey'), scope: scope),
+            MerchantSettingsScreen(key: ValueKey('settings:$viewKey'), storeId: scope.storeId),
           ],
         ),
       ),
@@ -679,8 +677,8 @@ class _MerchantDashboardScreenState extends State<MerchantDashboardScreen> {
     final user = Provider.of<SupabaseProvider>(context).currentUserProfile;
     final items = [
       (Icons.dashboard_outlined, Icons.dashboard, 'الرئيسية'),
-      (Icons.inventory_2_outlined, Icons.inventory_2, 'المنتجات'),
-      (Icons.shopping_cart_outlined, Icons.shopping_cart, 'الطلبات'),
+      (Icons.inventory_2_outlined, Icons.inventory_2, _productsTabLabel),
+      (Icons.shopping_cart_outlined, Icons.shopping_cart, _ordersTabLabel),
       (Icons.bar_chart_outlined, Icons.bar_chart, 'التقارير'),
       (Icons.settings_outlined, Icons.settings, 'الإعدادات'),
     ];
@@ -772,7 +770,7 @@ class _MerchantDashboardScreenState extends State<MerchantDashboardScreen> {
                           shape: RoundedRectangleBorder(
                             borderRadius: BorderRadius.circular(8),
                           ),
-                          onTap: () => setState(() => _selectedIndex = index),
+                          onTap: _scope == null ? null : () => _selectTab(index),
                         ),
                       );
                     }),
@@ -911,22 +909,23 @@ class _MerchantDashboardScreenState extends State<MerchantDashboardScreen> {
             child: ListView(
               padding: EdgeInsets.zero,
               children: [
-                ListTile(
-                  leading: Icon(
-                    Icons.add_box_outlined,
-                    color: colorScheme.onSurfaceVariant,
-                  ),
-                  title: Text(
-                    'إضافة منتج',
-                    style: textTheme.bodyLarge?.copyWith(
+                if (_isRestaurant && _scope?.isCurrent == true)
+                  ListTile(
+                    leading: Icon(
+                      Icons.restaurant_menu_outlined,
                       color: colorScheme.onSurfaceVariant,
                     ),
+                    title: Text(
+                      'قائمة الطعام',
+                      style: textTheme.bodyLarge?.copyWith(
+                        color: colorScheme.onSurfaceVariant,
+                      ),
+                    ),
+                    onTap: () {
+                      Navigator.pop(context);
+                      _selectTab(1);
+                    },
                   ),
-                  onTap: () {
-                    Navigator.pop(context);
-                    Navigator.pushNamed(context, AppRoutes.addEditProduct);
-                  },
-                ),
                 ListTile(
                   leading: Icon(
                     Icons.account_balance_wallet_outlined,
@@ -1184,8 +1183,6 @@ class _MerchantDashboardScreenState extends State<MerchantDashboardScreen> {
   }
 
   Widget _buildDashboardHome() {
-    final productProvider = Provider.of<ProductProvider>(context);
-    final orderProvider = Provider.of<OrderProvider>(context);
     final merchantProvider = Provider.of<MerchantProvider>(context);
     final colorScheme = Theme.of(context).colorScheme;
     final textTheme = Theme.of(context).textTheme;
@@ -1196,11 +1193,10 @@ class _MerchantDashboardScreenState extends State<MerchantDashboardScreen> {
     AppLogger.info(
       '🔍 Merchant: ${merchantProvider.selectedMerchant?.businessName}',
     );
-    AppLogger.info('🔍 Products: ${productProvider.storeProductCount}');
-    AppLogger.info('🔍 Orders: ${orderProvider.orders.length}');
 
     // Show loading if merchant data is being loaded
-    if (merchantProvider.isLoading || !_isInitialized) {
+    if (merchantProvider.isLoading || !_isInitialized ||
+        Supabase.instance.client.auth.currentUser?.id != _currentUserId) {
       return _buildShimmerDashboard(colorScheme);
     }
 
@@ -1245,7 +1241,6 @@ class _MerchantDashboardScreenState extends State<MerchantDashboardScreen> {
               FilledButton.icon(
                 onPressed: () async {
                   merchantProvider.clearData();
-                  productProvider.clearProducts(resetCount: false);
                   _storeId = null;
                   _store = null;
                   if (mounted) {
@@ -1271,7 +1266,7 @@ class _MerchantDashboardScreenState extends State<MerchantDashboardScreen> {
     }
 
     // Show message if no merchant found
-    if (merchantProvider.selectedMerchant == null) {
+    if (merchantProvider.selectedMerchant == null || _storeId == null) {
       return Center(
         child: Padding(
           padding: const EdgeInsets.all(24),
@@ -1312,22 +1307,14 @@ class _MerchantDashboardScreenState extends State<MerchantDashboardScreen> {
       );
     }
 
+    if (_scope?.usesFoodDashboard == false) {
+      return _buildWarehouseDashboardHome(merchantProvider.selectedMerchant!);
+    }
+
     return LayoutBuilder(
       builder: (context, constraints) {
         final isWideScreen = constraints.maxWidth > 600;
         final crossAxisCount = isWideScreen ? 4 : 2;
-
-        // حساب الإحصائيات
-        final pendingOrders = orderProvider.orders
-            .where((o) => o.status == OrderStatus.pending)
-            .length;
-        final activeOrders = orderProvider.orders
-            .where(
-              (o) =>
-                  o.status != OrderStatus.delivered &&
-                  o.status != OrderStatus.cancelled,
-            )
-            .length;
 
         final merchant = merchantProvider.selectedMerchant!;
         final isSuspended = merchant.status == 'suspended';
@@ -1335,7 +1322,6 @@ class _MerchantDashboardScreenState extends State<MerchantDashboardScreen> {
         return RefreshIndicator(
           onRefresh: () async {
             merchantProvider.clearData();
-            productProvider.clearProducts(resetCount: false);
             _storeId = null;
             _store = null;
             setState(() {
@@ -1357,27 +1343,14 @@ class _MerchantDashboardScreenState extends State<MerchantDashboardScreen> {
                   _buildSuspendedStorePanel(merchant, colorScheme, textTheme),
                 ] else ...[
                   // البطاقات الإحصائية
-                  _buildStatsGrid(
-                    isWideScreen,
-                    crossAxisCount,
-                    productProvider,
-                    orderProvider,
-                    pendingOrders,
-                    activeOrders,
-                    colorScheme,
-                  ),
-                  const SizedBox(height: 16),
-
-                  // التنبيهات الهامة
-                  if (pendingOrders > 0)
-                    _buildAlertCard(
-                      'طلبات جديدة تحتاج للمراجعة',
-                      'لديك $pendingOrders ${pendingOrders == 1 ? "طلب جديد" : "طلبات جديدة"} في انتظار الموافقة',
-                      Icons.notification_important,
-                      colorScheme.primary,
-                      () => setState(() => _selectedIndex = 2),
+                  _buildStatsGrid(isWideScreen, crossAxisCount, colorScheme),
+                  if (_summary == null)
+                    TextButton.icon(
+                      onPressed: () => _loadData(force: true),
+                      icon: const Icon(Icons.refresh),
+                      label: const Text('تعذر تحميل ملخص المتجر. إعادة المحاولة'),
                     ),
-                  if (pendingOrders > 0) const SizedBox(height: 16),
+                  const SizedBox(height: 16),
 
                   // الطلبات الأخيرة
                   _buildSectionHeader(
@@ -1395,6 +1368,60 @@ class _MerchantDashboardScreenState extends State<MerchantDashboardScreen> {
           ),
         );
       },
+    );
+  }
+
+  Widget _buildWarehouseDashboardHome(MerchantModel merchant) {
+    final subscription = _warehouseSubscription;
+    final expiry = subscription?.expiresAt ?? merchant.packageExpiryDate;
+    final status = subscription?.status ?? merchant.status;
+    final expired = expiry != null && !expiry.isAfter(DateTime.now());
+    final active = status == 'active' && expiry != null && !expired;
+    final expiryDate = expiry == null ? null : Helpers.formatDate(expiry.toLocal());
+    final tier = subscription?.tier?.trim();
+    final label = tier != null && tier.isNotEmpty
+        ? tier
+        : (subscription?.trialUsed ?? merchant.trialUsed) && expiry != null
+        ? 'الفترة التجريبية المجانية'
+        : active
+        ? 'الباقة الحالية'
+        : 'بدون باقة نشطة';
+    final subscriptionDetails = expired
+        ? 'انتهت في $expiryDate'
+        : active
+        ? 'نشطة حتى $expiryDate'
+        : 'الاشتراك غير نشط';
+    final theme = Theme.of(context);
+
+    return Directionality(
+      textDirection: TextDirection.rtl,
+      child: RefreshIndicator(
+        onRefresh: () => _loadData(force: true),
+        child: SingleChildScrollView(
+          physics: const AlwaysScrollableScrollPhysics(),
+          padding: const EdgeInsets.all(16),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              WarehouseHomeOverview(
+                walletBalance: _walletBalance,
+                subscriptionName: label,
+                subscriptionDetails: subscriptionDetails,
+                report: _warehouseReport,
+                alerts: _warehouseAlerts,
+                recentSales: _warehouseRecentSales,
+                onRetry: () => _loadData(force: true),
+                onOpenProducts: () => _selectTab(1),
+                onOpenSales: () => _selectTab(2),
+              ),
+              if (status == 'suspended') ...[
+                const SizedBox(height: 16),
+                _buildSuspendedStorePanel(merchant, theme.colorScheme, theme.textTheme),
+              ],
+            ],
+          ),
+        ),
+      ),
     );
   }
 
@@ -1502,7 +1529,8 @@ class _MerchantDashboardScreenState extends State<MerchantDashboardScreen> {
                 ],
               ),
             ),
-            _buildStoreStatusToggle(),
+            if (!_isRestaurant && _scope?.isCurrent == true)
+              Text(_store?.isOpen == true ? 'المتجر مفتوح' : 'المتجر مغلق'),
           ],
         ),
         if (showNegativeWalletWarning) ...[
@@ -1517,53 +1545,85 @@ class _MerchantDashboardScreenState extends State<MerchantDashboardScreen> {
   Widget _buildStatsGrid(
     bool isWideScreen,
     int crossAxisCount,
-    ProductProvider productProvider,
-    OrderProvider orderProvider,
-    int pendingOrders,
-    int activeOrders,
     ColorScheme colorScheme,
   ) {
+    final summary = _summary;
     return GridView.count(
       shrinkWrap: true,
       physics: const NeverScrollableScrollPhysics(),
       crossAxisCount: crossAxisCount,
       crossAxisSpacing: 12,
       mainAxisSpacing: 12,
-      childAspectRatio: isWideScreen ? 1.5 : 1.0,
+      childAspectRatio: isWideScreen ? 1.35 : 0.9,
       children: [
+        if (_isRestaurant) ...[
+          _buildEnhancedStatCard(
+            'طلبات اليوم',
+            summary?.todayOrders.toString() ?? '—',
+            'منذ بداية اليوم',
+            Icons.receipt_long_outlined,
+            colorScheme.primary,
+            () => _selectTab(2),
+          ),
+          _buildEnhancedStatCard(
+            'مبيعات اليوم',
+            summary == null ? '—' : '${summary.todaySales.toStringAsFixed(2)} ج.م',
+            'أصناف الطلبات المسلّمة اليوم',
+            Icons.trending_up_outlined,
+            Colors.green,
+            () => _selectTab(3),
+          ),
+          _buildEnhancedStatCard(
+            'صافي المستحقات',
+            summary == null ? '—' : '${summary.netPayout.toStringAsFixed(2)} ج.م',
+            'بعد الخصومات والعمولات',
+            Icons.account_balance_wallet_outlined,
+            colorScheme.secondary,
+            null,
+          ),
+          _buildEnhancedStatCard(
+            'أصناف القائمة المتاحة',
+            summary?.availableMenuItems.toString() ?? '—',
+            'أصناف جاهزة للطلب',
+            Icons.restaurant_menu_outlined,
+            colorScheme.tertiary,
+            () => _selectTab(1),
+          ),
+        ] else ...[
         _buildEnhancedStatCard(
-          'المنتجات',
-          '${productProvider.storeProductCount}',
-          'منتج نشط',
+          'إجمالي مبيعات المنتجات',
+          summary == null ? '—' : '${summary.totalProductSales.toStringAsFixed(2)} ج.م',
+          'منتجات الطلبات المسلّمة',
+          Icons.trending_up_outlined,
+          Colors.green,
+          () => setState(() => _selectedIndex = 3),
+        ),
+        _buildEnhancedStatCard(
+          'صافي المستحقات',
+          summary == null ? '—' : '${summary.netPayout.toStringAsFixed(2)} ج.م',
+          'بعد الخصومات والعمولات',
+          Icons.account_balance_wallet_outlined,
+          colorScheme.secondary,
+          null,
+        ),
+        _buildEnhancedStatCard(
+          'الأصناف النشطة في المستودع',
+          summary?.warehouseItems.toString() ?? '—',
+          'أصناف FBS لها مخزون',
           Icons.inventory_2_outlined,
           colorScheme.primary,
           () => setState(() => _selectedIndex = 1),
         ),
         _buildEnhancedStatCard(
-          'الطلبات الجديدة',
-          '$pendingOrders',
-          'في انتظار الموافقة',
-          Icons.schedule_outlined,
+          'تنبيهات المخزون المنخفض',
+          summary?.lowStockItems.toString() ?? '—',
+          '${MerchantStoreScope.lowStockThreshold} وحدات أو أقل',
+          Icons.warning_amber_rounded,
           Colors.orange,
-          () => setState(() => _selectedIndex = 2),
-          showBadge: pendingOrders > 0,
+          () => setState(() => _selectedIndex = 1),
+          showBadge: (summary?.lowStockItems ?? 0) > 0,
         ),
-        _buildEnhancedStatCard(
-          'الطلبات النشطة',
-          '$activeOrders',
-          'قيد التنفيذ',
-          Icons.sync_outlined,
-          colorScheme.secondary,
-          () => setState(() => _selectedIndex = 2),
-        ),
-        _buildEnhancedStatCard(
-          'إجمالي المبيعات',
-          _calculateTotalSales().toStringAsFixed(0),
-          'طلبات مكتملة',
-          Icons.trending_up_outlined,
-          Colors.green,
-          () => setState(() => _selectedIndex = 3),
-        ),
+        ],
       ],
     );
   }
@@ -1705,69 +1765,6 @@ class _MerchantDashboardScreenState extends State<MerchantDashboardScreen> {
     );
   }
 
-  // بطاقة تنبيه
-  Widget _buildAlertCard(
-    String title,
-    String message,
-    IconData icon,
-    Color color,
-    VoidCallback onTap,
-  ) {
-    final colorScheme = Theme.of(context).colorScheme;
-    final textTheme = Theme.of(context).textTheme;
-
-    return Card(
-      elevation: 0,
-      color: color.withValues(alpha: 0.1),
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(12),
-        side: BorderSide(color: color.withValues(alpha: 0.3), width: 1),
-      ),
-      child: InkWell(
-        onTap: onTap,
-        borderRadius: BorderRadius.circular(12),
-        child: Padding(
-          padding: const EdgeInsets.all(16),
-          child: Row(
-            children: [
-              Container(
-                padding: const EdgeInsets.all(12),
-                decoration: BoxDecoration(
-                  color: color,
-                  borderRadius: BorderRadius.circular(12),
-                ),
-                child: Icon(icon, color: Colors.white, size: 24),
-              ),
-              const SizedBox(width: 16),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      title,
-                      style: textTheme.titleSmall?.copyWith(
-                        fontWeight: FontWeight.bold,
-                        color: color,
-                      ),
-                    ),
-                    const SizedBox(height: 4),
-                    Text(
-                      message,
-                      style: textTheme.bodySmall?.copyWith(
-                        color: colorScheme.onSurfaceVariant,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-              Icon(Icons.arrow_forward_ios, size: 16, color: color),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-
   Widget _buildWalletBalanceWarning(
     ColorScheme colorScheme,
     TextTheme textTheme,
@@ -1823,12 +1820,11 @@ class _MerchantDashboardScreenState extends State<MerchantDashboardScreen> {
   }
 
   Widget _buildRecentOrders() {
-    final orderProvider = Provider.of<OrderProvider>(context);
     final colorScheme = Theme.of(context).colorScheme;
     final textTheme = Theme.of(context).textTheme;
 
     // Get the most recent 5 orders
-    final recentOrders = orderProvider.orders.take(5).toList();
+    final recentOrders = _recentOrders;
 
     if (recentOrders.isEmpty) {
       return Card(
@@ -1968,7 +1964,7 @@ class _MerchantDashboardScreenState extends State<MerchantDashboardScreen> {
         crossAxisAlignment: CrossAxisAlignment.end,
         children: [
           Text(
-            order.totalAmount.toStringAsFixed(0),
+            order.items.fold<double>(0, (total, item) => total + item.totalPrice).toStringAsFixed(2),
             style: textTheme.titleMedium?.copyWith(
               fontWeight: FontWeight.bold,
               color: colorScheme.primary,
@@ -2117,121 +2113,461 @@ class _MerchantDashboardScreenState extends State<MerchantDashboardScreen> {
     );
   }
 
-  double _calculateTotalSales() {
-    final orderProvider = Provider.of<OrderProvider>(context, listen: false);
-    // حساب إجمالي المبيعات للطلبات التي تم توصيلها فقط
-    return orderProvider.orders
-        .where((order) => order.status == OrderStatus.delivered)
-        .fold<double>(0.0, (total, order) => total + order.totalAmount);
+  void _selectTab(int index) {
+    setState(() => _selectedIndex = index);
+    if (index == 0) _refreshStoreSummary();
   }
 
-  // بناء زر حالة المتجر (مفتوح / مغلق) بشكل مرن وجميل
-  Widget _buildStoreStatusToggle() {
-    if (_store == null) return const SizedBox.shrink();
-    final textTheme = Theme.of(context).textTheme;
-    final merchantProvider = Provider.of<MerchantProvider>(context, listen: false);
-    final isSuspended = merchantProvider.selectedMerchant?.status == 'suspended';
-    final isOpen = _store!.isOpen && !isSuspended;
+  Future<void> _refreshStoreSummary() async {
+    final scope = _scope;
+    if (scope == null || !scope.isCurrent) return;
+    if (!scope.usesFoodDashboard) {
+      if (_isLoadingData) return;
+      await Future.wait([_loadWarehouseHome(scope), _loadWalletBalance(scope)]);
+      return;
+    }
+    try {
+      final summary = await scope.fetchSummary();
+      if (mounted && _scope == scope && scope.isCurrent) {
+        setState(() => _summary = summary);
+      }
+    } catch (error) {
+      AppLogger.error('تعذر تحديث مؤشرات المتجر', error);
+    }
+  }
 
-    return Card(
-      elevation: 0,
-      color: isOpen
-          ? Colors.green.shade50
-          : Colors.red.shade50,
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(20),
-        side: BorderSide(
-          color: isOpen ? Colors.green.shade200 : Colors.red.shade200,
-          width: 1.5,
-        ),
-      ),
-      margin: EdgeInsets.zero,
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 2),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Container(
-              width: 8,
-              height: 8,
-              decoration: BoxDecoration(
-                color: isOpen ? Colors.green : Colors.red,
-                shape: BoxShape.circle,
-              ),
-            ),
-            const SizedBox(width: 8),
-            Text(
-              isOpen ? 'مفتوح' : 'مغلق',
-              style: textTheme.labelMedium?.copyWith(
-                fontWeight: FontWeight.bold,
-                color: isOpen ? Colors.green.shade800 : Colors.red.shade800,
-                fontSize: 12,
-              ),
-            ),
-            const SizedBox(width: 4),
-            _isLoadingStatus
-                ? const SizedBox(
-                    width: 20,
-                    height: 20,
-                    child: CircularProgressIndicator(
-                      strokeWidth: 2,
-                      valueColor: AlwaysStoppedAnimation<Color>(Colors.grey),
-                    ),
-                  )
-                : Transform.scale(
-                    scale: 0.8,
-                    child: Switch.adaptive(
-                      value: isOpen,
-                      activeThumbColor: Colors.green,
-                      activeTrackColor: Colors.green.shade300,
-                      onChanged: isSuspended || _isLoadingStatus
-                          ? null
-                          : (val) => _toggleStoreStatus(val),
-                    ),
-                  ),
-          ],
-        ),
-      ),
+  void _stopWatchingStore() {
+    final channel = _storeChannel;
+    _storeChannel = null;
+    if (channel != null) {
+      unawaited(Supabase.instance.client.removeChannel(channel));
+    }
+  }
+
+  void _watchStore(MerchantStoreScope scope) {
+    _stopWatchingStore();
+    _storeChannel = Supabase.instance.client
+        .channel('merchant-store-${scope.storeId}-${identityHashCode(this)}-${++_storeSubscription}')
+        .onPostgresChanges(
+          event: PostgresChangeEvent.update,
+          schema: 'public',
+          table: 'stores',
+          filter: PostgresChangeFilter(
+            type: PostgresChangeFilterType.eq,
+            column: 'id',
+            value: scope.storeId,
+          ),
+          callback: (event) {
+            if (!mounted || _scope != scope || !scope.isCurrent) return;
+            final updated = StoreModel.fromSupabaseMap(event.newRecord);
+            if (updated.fulfillmentType != scope.store.fulfillmentType ||
+                updated.category != scope.store.category) {
+              _loadData(force: true);
+            } else {
+              setState(() => _store = updated);
+            }
+          },
+        )
+        .subscribe();
+  }
+
+  @override
+  void dispose() {
+    _stopWatchingStore();
+    super.dispose();
+  }
+
+  Widget _buildKitchenStatusToggle() {
+    final accepting = _store?.isAcceptingOrders ?? false;
+    return SwitchListTile.adaptive(
+      secondary: Icon(accepting ? Icons.restaurant_outlined : Icons.pause_circle_outline),
+      title: Text(accepting ? 'استقبال الطلبات مفتوح' : 'إيقاف مؤقت'),
+      value: accepting,
+      onChanged: _isLoadingStatus ? null : _toggleKitchenStatus,
     );
   }
 
-  // تحديث حالة فتح/إغلاق المتجر فورياً في السيرفر وتحديث الواجهة
-  Future<void> _toggleStoreStatus(bool value) async {
-    if (_store == null) return;
+  Future<void> _toggleKitchenStatus(bool accepting) =>
+      _updateStoreAvailability((scope) => scope.setAcceptingOrders(accepting));
+
+  Future<void> _updateStoreAvailability(
+    Future<StoreModel> Function(MerchantStoreScope) update,
+  ) async {
+    final scope = _scope;
+    if (scope == null || !scope.isCurrent || _isLoadingStatus) return;
     setState(() => _isLoadingStatus = true);
     try {
-      final updated = await StoreService.updateStoreFieldsV2(
-        storeId: _store!.id,
-        isOpen: value,
-      );
-      if (updated != null) {
-        setState(() {
-          _store = updated;
-        });
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(
-              content: Text(value ? 'تم فتح المتجر بنجاح ✓' : 'تم إغلاق المتجر مؤقتاً ✓'),
-              backgroundColor: value ? Colors.green : Colors.red,
-              duration: const Duration(seconds: 2),
-            ),
-          );
-        }
-      }
-    } catch (e) {
-      if (mounted) {
+      final updated = await update(scope);
+      if (mounted && _scope == scope && scope.isCurrent) setState(() => _store = updated);
+    } catch (_) {
+      if (mounted && _scope == scope) {
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text('فشل تغيير حالة المتجر: $e'),
-            backgroundColor: Colors.red,
-          ),
+          const SnackBar(content: Text('تعذر تحديث حالة المتجر. حاول مرة أخرى.')),
         );
       }
     } finally {
-      if (mounted) {
-        setState(() => _isLoadingStatus = false);
-      }
+      if (mounted) setState(() => _isLoadingStatus = false);
     }
+  }
+}
+
+class WarehouseHomeOverview extends StatelessWidget {
+  const WarehouseHomeOverview({
+    super.key,
+    required this.walletBalance,
+    required this.subscriptionName,
+    required this.subscriptionDetails,
+    required this.report,
+    required this.alerts,
+    required this.recentSales,
+    required this.onRetry,
+    required this.onOpenProducts,
+    required this.onOpenSales,
+  });
+
+  final double? walletBalance;
+  final String subscriptionName;
+  final String subscriptionDetails;
+  final WarehouseReport? report;
+  final List<WarehouseStockAlert>? alerts;
+  final List<MerchantSoldItem>? recentSales;
+  final VoidCallback onRetry;
+  final VoidCallback onOpenProducts;
+  final VoidCallback onOpenSales;
+
+  static const _lowWalletBalance = 10.0;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final balance = walletBalance;
+    final dark = theme.brightness == Brightness.dark;
+    final amber = dark ? Colors.orange.shade200 : Colors.orange.shade900;
+    final balanceColor = balance == null
+        ? colors.onSurfaceVariant
+        : balance < 0
+        ? colors.error
+        : balance <= _lowWalletBalance
+        ? amber
+        : colors.primary;
+    final totals = report;
+    final stockAlerts = alerts;
+    final sales = recentSales;
+    final cards = [
+      (title: 'إجمالي المبيعات', value: totals == null
+          ? '—' : Helpers.formatCurrency(totals.salesRevenue),
+        icon: Icons.trending_up_rounded, secondary: null),
+      (title: 'القطع المباعة', value: totals?.soldUnits.toString() ?? '—',
+        icon: Icons.shopping_bag_outlined, secondary: null),
+      (title: 'الرصيد بالمستودع', value: totals?.warehouseUnits.toString() ?? '—',
+        icon: Icons.inventory_2_outlined,
+        secondary: totals == null ? null : '${totals.activeSkuCount} صنف نشط'),
+      (title: 'نواقص المخزون', value: totals == null
+          ? '—' : '${totals.lowStockSkuCount + totals.outOfStockSkuCount}',
+        icon: Icons.warning_amber_rounded, secondary: null),
+    ];
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Card(
+          color: colors.surfaceContainerLow,
+          margin: EdgeInsets.zero,
+          elevation: 0,
+          child: Padding(
+            padding: const EdgeInsets.all(16),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Icon(Icons.account_balance_wallet_outlined),
+                      const SizedBox(height: 6),
+                      Text('رصيد محفظة المتجر', style: theme.textTheme.labelMedium),
+                      Text(
+                        balance == null ? 'غير متاح' : Helpers.formatCurrency(balance),
+                        style: theme.textTheme.titleLarge?.copyWith(color: balanceColor),
+                      ),
+                      if (balance != null && balance <= _lowWalletBalance)
+                        Text(
+                          balance < 0 ? 'رصيد سالب' : 'رصيد منخفض',
+                          style: theme.textTheme.bodySmall?.copyWith(color: balanceColor),
+                        ),
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Icon(Icons.workspace_premium_outlined),
+                      const SizedBox(height: 6),
+                      Text('اشتراك المتجر', style: theme.textTheme.labelMedium),
+                      Text(subscriptionName, style: theme.textTheme.titleMedium),
+                      Text(
+                        subscriptionDetails,
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: colors.onSurfaceVariant,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(height: 12),
+        LayoutBuilder(
+          builder: (context, constraints) {
+            const spacing = 10.0;
+            final columns = constraints.maxWidth >= 720 ? 4 : 2;
+            final width = (constraints.maxWidth - spacing * (columns - 1)) / columns;
+            return Wrap(
+              spacing: spacing,
+              runSpacing: spacing,
+              children: [
+                for (final entry in cards.indexed)
+                  SizedBox(
+                    width: width,
+                    child: Card(
+                      elevation: 0,
+                      margin: EdgeInsets.zero,
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(14),
+                        side: BorderSide(color: colors.outlineVariant),
+                      ),
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(minHeight: 126),
+                        child: Padding(
+                          padding: const EdgeInsets.all(12),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Icon(entry.$2.icon,
+                                color: entry.$1 == 3 ? amber : colors.primary),
+                              const SizedBox(height: 8),
+                              Text(entry.$2.title, style: theme.textTheme.labelMedium),
+                              const SizedBox(height: 4),
+                              Text(entry.$2.value, style: theme.textTheme.titleMedium),
+                              if (entry.$2.secondary case final detail?)
+                                Text(detail, style: theme.textTheme.bodySmall),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+              ],
+            );
+          },
+        ),
+        if (totals == null || stockAlerts == null || sales == null || balance == null)
+          Align(
+            alignment: AlignmentDirectional.centerStart,
+            child: TextButton.icon(
+              onPressed: onRetry,
+              icon: const Icon(Icons.refresh),
+              label: const Text('إعادة محاولة تحميل بيانات المستودع'),
+            ),
+          ),
+        const SizedBox(height: 20),
+        _warehouseSectionHeader(context, 'تنبيهات نواقص المخزون بالمستودع', onOpenProducts),
+        const SizedBox(height: 8),
+        Card(
+          margin: EdgeInsets.zero,
+          child: stockAlerts == null || stockAlerts.isEmpty
+              ? Padding(
+                  padding: const EdgeInsets.all(16),
+                  child: Text(stockAlerts == null
+                      ? 'تعذر تحميل تنبيهات المخزون' : 'لا توجد نواقص في المخزون'),
+                )
+              : Column(
+                  children: [
+                    for (final (index, alert) in stockAlerts.indexed) ...[
+                      if (index > 0) const Divider(height: 1),
+                      ListTile(
+                        key: ValueKey(alert.id),
+                        leading: ClipRRect(
+                          borderRadius: BorderRadius.circular(8),
+                          child: SafeNetworkImage(
+                            imageUrl: alert.imageUrl ?? '',
+                            width: 40,
+                            height: 40,
+                            defaultIcon: Icons.inventory_2_outlined,
+                          ),
+                        ),
+                        title: Text(alert.name,
+                          maxLines: 1, overflow: TextOverflow.ellipsis),
+                        trailing: DecoratedBox(
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(8),
+                            color: alert.stockQuantity == 0
+                                ? colors.errorContainer : amber.withValues(alpha: 0.12),
+                          ),
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+                            child: Text(
+                              '${alert.stockQuantity} متبقي',
+                              style: theme.textTheme.labelMedium?.copyWith(
+                                color: alert.stockQuantity == 0 ? colors.onErrorContainer : amber,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+        ),
+        const SizedBox(height: 20),
+        _warehouseSectionHeader(context, 'أحدث الأصناف المباعة', onOpenSales),
+        const SizedBox(height: 8),
+        Card(
+          margin: EdgeInsets.zero,
+          child: sales == null || sales.isEmpty
+              ? Padding(
+                  padding: const EdgeInsets.all(16),
+                  child: Text(sales == null
+                      ? 'تعذر تحميل أحدث الأصناف المباعة' : 'لا توجد أصناف مباعة'),
+                )
+              : Column(
+                  children: [
+                    for (final (index, sale) in sales.take(5).indexed) ...[
+                      if (index > 0) const Divider(height: 1),
+                      Padding(
+                        key: ValueKey(sale.id),
+                        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            Text(sale.productName, style: theme.textTheme.titleSmall),
+                            const SizedBox(height: 4),
+                            Wrap(
+                              spacing: 12,
+                              runSpacing: 4,
+                              children: [
+                                Text('×${sale.quantity}', textDirection: TextDirection.ltr),
+                                Text(Helpers.formatCurrency(sale.totalPrice)),
+                                if (sale.soldAt?.toLocal() case final date?)
+                                  Text(
+                                    '${Helpers.formatDate(date)} ${Helpers.formatTime(date, format: 'HH:mm')}',
+                                    textDirection: TextDirection.ltr,
+                                    style: theme.textTheme.bodySmall,
+                                  ),
+                              ],
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+        ),
+      ],
+    );
+  }
+
+  Widget _warehouseSectionHeader(
+    BuildContext context,
+    String title,
+    VoidCallback onOpen,
+  ) {
+    return Row(
+      children: [
+        Expanded(child: Text(title, style: Theme.of(context).textTheme.titleSmall)),
+        TextButton(onPressed: onOpen, child: const Text('عرض الكل')),
+      ],
+    );
+  }
+}
+
+class MerchantDashboardNavigationBar extends StatelessWidget {
+  const MerchantDashboardNavigationBar({
+    super.key,
+    required this.isRestaurant,
+    required this.selectedIndex,
+    required this.onDestinationSelected,
+  });
+
+  final bool isRestaurant;
+  final int selectedIndex;
+  final ValueChanged<int>? onDestinationSelected;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final navTheme = NavigationBarTheme.of(context);
+    final destinations = [
+      const NavigationDestination(
+        icon: Icon(Icons.dashboard_outlined),
+        selectedIcon: Icon(Icons.dashboard),
+        label: 'الرئيسية',
+      ),
+      NavigationDestination(
+        icon: const Icon(Icons.inventory_2_outlined),
+        selectedIcon: const Icon(Icons.inventory_2),
+        label: isRestaurant ? 'قائمة المطعم' : 'المنتجات',
+      ),
+      NavigationDestination(
+        icon: const Icon(Icons.shopping_cart_outlined),
+        selectedIcon: const Icon(Icons.shopping_cart),
+        label: isRestaurant ? 'طلبات المطبخ' : 'الأصناف المباعة',
+      ),
+      const NavigationDestination(
+        icon: Icon(Icons.bar_chart_outlined),
+        selectedIcon: Icon(Icons.bar_chart),
+        label: 'التقارير',
+      ),
+      const NavigationDestination(
+        icon: Icon(Icons.settings_outlined),
+        selectedIcon: Icon(Icons.settings),
+        label: 'الإعدادات',
+      ),
+    ];
+
+    return NavigationBar(
+      selectedIndex: selectedIndex,
+      onDestinationSelected: onDestinationSelected,
+      labelBehavior: isRestaurant
+          ? null
+          : NavigationDestinationLabelBehavior.alwaysShow,
+      labelPadding: isRestaurant
+          ? null
+          : const EdgeInsets.symmetric(horizontal: 2),
+      labelTextStyle: isRestaurant
+          ? null
+          : WidgetStateProperty.resolveWith((states) {
+              final style = navTheme.labelTextStyle?.resolve(states) ??
+                  theme.textTheme.labelMedium ??
+                  const TextStyle();
+              final colors = theme.colorScheme;
+              return style.copyWith(
+                fontSize: 11,
+                letterSpacing: 0,
+                color: style.color ??
+                    (states.contains(WidgetState.selected)
+                        ? colors.onSurface
+                        : colors.onSurfaceVariant),
+              );
+            }),
+      destinations: isRestaurant
+          ? destinations
+          : [
+              for (final destination in destinations)
+                DefaultTextStyle.merge(
+                  maxLines: 1,
+                  softWrap: false,
+                  overflow: TextOverflow.ellipsis,
+                  textAlign: TextAlign.center,
+                  child: destination,
+                ),
+            ],
+    );
   }
 }
 

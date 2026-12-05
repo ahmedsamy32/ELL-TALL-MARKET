@@ -50,6 +50,8 @@ class StoreModel with BaseModelMixin {
   final bool isOpen; // BOOLEAN DEFAULT TRUE
   final double deliveryFee; // DECIMAL(10,2) DEFAULT 0
   final double minOrder; // DECIMAL(10,2) DEFAULT 0
+  final String fulfillmentType;
+  final bool isAcceptingOrders;
   final String deliveryMode; // TEXT CHECK store/app
   final double deliveryRadiusKm; // NUMERIC DEFAULT 7
   final double rating; // DECIMAL(2,1) DEFAULT 0.0
@@ -83,6 +85,8 @@ class StoreModel with BaseModelMixin {
     this.isOpen = true,
     this.deliveryFee = 0.0,
     this.minOrder = 0.0,
+    this.fulfillmentType = 'fbs',
+    this.isAcceptingOrders = true,
     this.deliveryMode = 'app',
     this.deliveryRadiusKm = 7.0,
     this.rating = 0.0,
@@ -148,6 +152,8 @@ class StoreModel with BaseModelMixin {
       minOrder: map['min_order'] != null
           ? double.parse(map['min_order'].toString())
           : 0.0,
+      fulfillmentType: map['fulfillment_type'] as String? ?? 'fbs',
+      isAcceptingOrders: map['is_accepting_orders'] as bool? ?? true,
       deliveryMode: map['delivery_mode'] as String? ?? 'app',
       deliveryRadiusKm: map['delivery_radius_km'] != null
           ? double.parse(map['delivery_radius_km'].toString())
@@ -206,6 +212,8 @@ class StoreModel with BaseModelMixin {
       'is_open': isOpen,
       'delivery_fee': deliveryFee,
       'min_order': minOrder,
+      'fulfillment_type': fulfillmentType,
+      'is_accepting_orders': isAcceptingOrders,
       'delivery_mode': deliveryMode,
       'delivery_radius_km': deliveryRadiusKm,
       'rating': rating,
@@ -269,6 +277,7 @@ class StoreModel with BaseModelMixin {
     double? deliveryFee,
     double? minOrder,
     double? rating,
+    bool? isAcceptingOrders,
     String? deliveryMode,
     double? deliveryRadiusKm,
     int? reviewCount,
@@ -299,6 +308,8 @@ class StoreModel with BaseModelMixin {
       isOpen: isOpen ?? this.isOpen,
       deliveryFee: deliveryFee ?? this.deliveryFee,
       minOrder: minOrder ?? this.minOrder,
+      fulfillmentType: fulfillmentType,
+      isAcceptingOrders: isAcceptingOrders ?? this.isAcceptingOrders,
       deliveryMode: deliveryMode ?? this.deliveryMode,
       deliveryRadiusKm: deliveryRadiusKm ?? this.deliveryRadiusKm,
       rating: rating ?? this.rating,
@@ -323,6 +334,9 @@ class StoreModel with BaseModelMixin {
   bool get hasCoordinates => latitude != null && longitude != null;
   bool get hasOpeningHours => openingHours != null && openingHours!.isNotEmpty;
   bool get hasCover => coverUrl != null && coverUrl!.isNotEmpty;
+  bool get isRestaurant => fulfillmentType == 'restaurant';
+  bool get isWarehouseSupplier => fulfillmentType == 'fbs';
+
   bool get deliversOwnOrders => deliveryMode == 'store';
   bool get usesPlatformDelivery => deliveryMode == 'app';
 

@@ -391,6 +391,7 @@ class _CartScreenState extends State<CartScreen> {
     // الحصول على معلومات التوصيل للمتجر
     final store = product['stores'] as Map<String, dynamic>?;
     final deliveryMode = store?['delivery_mode'] as String? ?? 'store';
+    final isRestaurant = store?['fulfillment_type'] == 'restaurant';
 
     return Container(
       margin: const EdgeInsets.only(bottom: 12),
@@ -753,7 +754,7 @@ class _CartScreenState extends State<CartScreen> {
                                       ),
                                       _buildQuantityButton(
                                         icon: Icons.add,
-                                        onPressed: quantity >= stockQuantity
+                                        onPressed: !isRestaurant && quantity >= stockQuantity
                                             ? null // تعطيل الزر عند الوصول للمخزون المتاح
                                             : () async {
                                                 final success =
@@ -793,8 +794,7 @@ class _CartScreenState extends State<CartScreen> {
                                 ),
                               ),
                               // عرض المخزون المتاح
-                              if (quantity >= stockQuantity ||
-                                  stockQuantity <= 5)
+                              if (!isRestaurant && (quantity >= stockQuantity || stockQuantity <= 5))
                                 Padding(
                                   padding: const EdgeInsets.only(
                                     top: 4,
@@ -976,21 +976,16 @@ class _CartScreenState extends State<CartScreen> {
       // جلب منتجات من **نفس المتاجر فقط** (لتجنب تعارض التوصيل)
       final response = await supabase
           .from('products')
-          .select('*, stores!inner(id, name, merchant_id, delivery_mode)')
+          .select('*, stores!inner(id, name, merchant_id, delivery_mode, fulfillment_type)')
           .inFilter('store_id', storeIds)
           .not('id', 'in', '(${productIdsInCart.join(',')})')
           .eq('is_active', true)
           .eq('in_stock', true)
           .limit(10);
 
-      final products = (response as List)
-          .where((item) {
-            final isActive = item['is_active'] == true;
-            final inStock = item['in_stock'] == true;
-            final stockQuantity = (item['stock_quantity'] as int?) ?? 0;
-            return isActive && inStock && stockQuantity > 0;
-          })
-          .map((item) => ProductModel.fromMap(item))
+      final products = response
+          .map(ProductModel.fromMap)
+          .where((product) => product.isAvailable)
           .toList();
 
       AppLogger.info(

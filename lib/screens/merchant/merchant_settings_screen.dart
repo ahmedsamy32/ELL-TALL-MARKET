@@ -11,6 +11,7 @@ import 'package:ell_tall_market/models/store_model.dart';
 import 'package:ell_tall_market/providers/merchant_provider.dart';
 import 'package:ell_tall_market/services/store_service.dart';
 import 'package:ell_tall_market/services/merchant_service.dart';
+import 'package:ell_tall_market/services/merchant_store_scope.dart';
 import 'package:ell_tall_market/providers/supabase_provider.dart';
 import 'package:ell_tall_market/screens/shared/advanced_map_screen.dart';
 import 'package:ell_tall_market/widgets/address/address_form_section.dart';
@@ -22,8 +23,13 @@ import 'package:ell_tall_market/models/delivery_zone_pricing_model.dart';
 
 class MerchantSettingsScreen extends StatefulWidget {
   final bool scrollToSections;
+  final String? storeId;
 
-  const MerchantSettingsScreen({super.key, this.scrollToSections = false});
+  const MerchantSettingsScreen({
+    super.key,
+    this.scrollToSections = false,
+    this.storeId,
+  });
 
   @override
   State<MerchantSettingsScreen> createState() => _MerchantSettingsScreenState();
@@ -31,14 +37,15 @@ class MerchantSettingsScreen extends StatefulWidget {
 
 class _MerchantSettingsScreenState extends State<MerchantSettingsScreen>
     with SingleTickerProviderStateMixin {
+  MerchantStoreScope? _scope;
   StoreModel? _store;
   bool _loading = true;
-  bool _isLoadingData = false;
   bool _saving = false;
   String? _error;
   String? _coverUrl;
-  String? _currentMerchantId;
-  VoidCallback? _mpListenerRef;
+  String? _userId;
+  bool _bound = false;
+  int _loadRequest = 0;
   int _logoCacheBuster = DateTime.now().millisecondsSinceEpoch;
   int _coverCacheBuster = DateTime.now().millisecondsSinceEpoch;
   String _deliveryMode = 'app';
@@ -82,6 +89,7 @@ class _MerchantSettingsScreenState extends State<MerchantSettingsScreen>
   String? _storeGovernorate;
   double? _storeLatitude;
   double? _storeLongitude;
+  _StoreAddressFields? _savedWarehouseAddress;
   List<DeliveryZonePricingModel> _ownerZones = <DeliveryZonePricingModel>[];
 
   List<Map<String, dynamic>> _branches = [];
@@ -100,20 +108,22 @@ class _MerchantSettingsScreenState extends State<MerchantSettingsScreen>
   void initState() {
     super.initState();
     _currentTabIndex = widget.scrollToSections ? 1 : 0;
-    _ensureTabController();
-    _loadOwnerZones();
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      _attachMerchantProviderListener();
-      _load();
-    });
   }
 
-  Future<void> _loadOwnerZones() async {
-    final zones = await DeliveryZonePricingService.getActiveZones();
-    if (!mounted) return;
-    setState(() {
-      _ownerZones = zones;
-    });
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final userId = context.watch<SupabaseProvider>().currentUser?.id;
+    if (_bound && userId == _userId) return;
+    _bound = true;
+    _userId = userId;
+    _load();
+  }
+
+  @override
+  void didUpdateWidget(covariant MerchantSettingsScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.storeId != widget.storeId) _load();
   }
 
   List<String> get _governorateOptions {
@@ -207,148 +217,131 @@ class _MerchantSettingsScreenState extends State<MerchantSettingsScreen>
     });
   }
 
-  Future<void> _ensureMerchantAvailable() async {
+  Future<void> _load() async {
+    final previousScope = _scope;
+    final userId = _userId;
+    final storeChanged =
+        widget.storeId != null && widget.storeId != previousScope?.storeId;
+    final sameOwner =
+        previousScope?.isCurrent == true &&
+        previousScope?.store.merchantId == userId;
+    if (_saving && sameOwner && !storeChanged) return;
+    final request = ++_loadRequest;
+
     setState(() {
-      _loading = true;
       _error = null;
+      if (!sameOwner || storeChanged) {
+        _scope = null;
+        _store = null;
+        _coverUrl = null;
+        _branches = [];
+        _sections = [];
+        _windows = [];
+        _ownerZones = [];
+        _pendingLogoBytes = null;
+        _pendingLogoFileName = null;
+        _pendingCoverBytes = null;
+        _pendingCoverFileName = null;
+        _saving = false;
+      }
+      _loading = userId != null;
     });
+    if (userId == null) return;
 
-    final mp = context.read<MerchantProvider>();
-    final auth = context.read<SupabaseProvider>();
-
-    if (mp.selectedMerchant != null) {
-      _currentMerchantId = mp.selectedMerchant!.id;
-      await _loadForMerchant(_currentMerchantId!);
-      return;
-    }
-
-    if (auth.isLoggedIn && auth.currentUserProfile != null) {
-      if (!mp.isLoading) {
-        try {
-          await mp.fetchMerchantByProfileId(auth.currentUserProfile!.id);
-          if (!mounted) return;
-          if (mp.selectedMerchant != null) {
-            _currentMerchantId = mp.selectedMerchant!.id;
-            await _loadForMerchant(_currentMerchantId!);
-            return;
-          }
-        } catch (_) {}
-      }
-
-      for (int i = 0; i < 6; i++) {
-        await Future.delayed(const Duration(milliseconds: 250));
-        if (!mounted) return;
-        if (mp.selectedMerchant != null) {
-          _currentMerchantId = mp.selectedMerchant!.id;
-          await _loadForMerchant(_currentMerchantId!);
-          return;
-        }
-      }
-    }
-
-    if (mounted) {
-      setState(() {
-        _loading = false;
-        _error = 'لا يوجد تاجر محدد';
-      });
-    }
-  }
-
-  Future<void> _loadForMerchant(String merchantId) async {
     try {
-      final store = await StoreService.getStoreByMerchantIdV2(merchantId);
-      if (!mounted) return;
-      setState(() {
-        _store = store;
-        _loading = false;
-        _error = null;
-        _logoCacheBuster = DateTime.now().millisecondsSinceEpoch;
-        _coverUrl = store?.coverUrl ?? _coverUrl;
-        _deliveryMode = store?.deliveryMode ?? _deliveryMode;
-      });
-      if (store != null) {
-        _nameCtrl.text = store.name;
-        _descCtrl.text = store.description ?? '';
-        _phoneCtrl.text = store.phone ?? '';
-        // تحميل الحقول المفصّلة من القاعدة (والfallback لتحليل العنوان المدمج)
-        _governorateCtrl.text = store.governorate ?? '';
-        _cityCtrl.text = store.city ?? '';
-        _areaCtrl.text = store.area ?? '';
-        _streetCtrl.text = store.street ?? '';
-        _landmarkCtrl.text = store.landmark ?? '';
-
-        if (_governorateCtrl.text.trim().isEmpty &&
-            _cityCtrl.text.trim().isEmpty &&
-            _streetCtrl.text.trim().isEmpty &&
-            store.address.trim().isNotEmpty) {
-          _parseAddressToFields(store.address);
-        }
-        _storeLatitude = store.latitude;
-        _storeLongitude = store.longitude;
-        _deliveryRadiusCtrl.text = store.deliveryRadiusKm.toStringAsFixed(0);
-        _deliveryFeeCtrl.text = store.deliveryFee.toStringAsFixed(0);
-        _minOrderCtrl.text = store.minOrder.toStringAsFixed(0);
-        _deliveryTimeCtrl.text = store.deliveryTime.toString();
-        _isOpen = store.isOpen;
-        _deliveryMode = store.deliveryMode;
-
-        if ((_coverUrl == null || _coverUrl!.isEmpty)) {
-          try {
-            final cover = await StoreService.getStoreCoverUrl(store.id);
-            if (mounted && cover != null) {
-              setState(() {
-                _coverUrl = cover;
-                _coverCacheBuster = DateTime.now().millisecondsSinceEpoch;
-              });
-            }
-          } catch (_) {}
-        }
-
-        try {
-          final results = await Future.wait([
-            StoreService.getStoreBranches(store.id),
-            StoreService.getStorePaymentMethods(store.id),
-            StoreService.getStoreOrderWindows(store.id),
-            StoreService.getStoreSections(store.id),
-          ]);
-
-          if (!mounted) return;
-
-          final branches = List<Map<String, dynamic>>.from(results[0] as List);
-          final payments = List<Map<String, dynamic>>.from(results[1] as List);
-          final windows = List<Map<String, dynamic>>.from(results[2] as List);
-          final sections = List<Map<String, dynamic>>.from(results[3] as List);
-
-          setState(() {
-            _branches = branches;
-            _windows = _normalizeWindows(windows);
-            _sections = sections;
-            _branchesVisible = math.min(_pageSize, _branches.length);
-            _sectionsVisible = math.min(_pageSize, _sections.length);
-            for (final m in ['cash', 'card', 'wallet']) {
-              final row = payments.firstWhere(
-                (e) => (e['method'] as String) == m,
-                orElse: () => {},
-              );
-              _paymentActive[m] = row.isNotEmpty
-                  ? (row['is_active'] == true)
-                  : false;
-            }
-          });
-
-          if (widget.scrollToSections) {
-            WidgetsBinding.instance.addPostFrameCallback((_) {
-              if (!mounted) return;
-              _currentTabIndex = 1;
-              _tabController?.animateTo(1);
-            });
-          }
-        } catch (e) {
-          AppLogger.warning('⚠️ تحذير: فشل تحميل بعض الإعدادات الثانوية: $e');
-        }
+      final scope = await MerchantStoreScope.resolve(storeId: widget.storeId);
+      if (!mounted || request != _loadRequest) return;
+      if (scope == null ||
+          !scope.isCurrent ||
+          scope.store.merchantId != userId) {
+        setState(() {
+          _scope = null;
+          _store = null;
+          _loading = false;
+        });
+        return;
       }
-    } catch (e) {
-      if (!mounted) return;
+
+      final store = scope.store;
+      final food = scope.usesFoodDashboard;
+      final results = await Future.wait<Object?>([
+        if (store.coverUrl?.isNotEmpty == true)
+          Future.value(store.coverUrl)
+        else
+          StoreService.getStoreCoverUrl(store.id),
+        StoreService.getStoreBranches(store.id),
+        if (food) ...[
+          StoreService.getStorePaymentMethods(store.id),
+          StoreService.getStoreOrderWindows(store.id),
+          StoreService.getStoreSections(store.id),
+          DeliveryZonePricingService.getActiveZones(),
+        ],
+      ]);
+
+      if (!mounted || request != _loadRequest || !scope.isCurrent) return;
+      final branches = results[1] as List<Map<String, dynamic>>;
+      _nameCtrl.text = store.name;
+      _descCtrl.text = store.description ?? '';
+      _phoneCtrl.text = store.phone ?? '';
+      _governorateCtrl.text = store.governorate ?? '';
+      _cityCtrl.text = store.city ?? '';
+      _areaCtrl.text = store.area ?? '';
+      _streetCtrl.text = store.street ?? '';
+      _landmarkCtrl.text = store.landmark ?? '';
+      _storeGovernorate = store.governorate;
+      _storeCity = store.city;
+      if (_governorateCtrl.text.trim().isEmpty &&
+          _cityCtrl.text.trim().isEmpty &&
+          _streetCtrl.text.trim().isEmpty &&
+          store.address.trim().isNotEmpty) {
+        _parseAddressToFields(store.address);
+      }
+      _storeLatitude = store.latitude;
+      _storeLongitude = store.longitude;
+      _deliveryRadiusCtrl.text = food
+          ? store.deliveryRadiusKm.toStringAsFixed(0)
+          : store.deliveryRadiusKm.toString();
+      _deliveryFeeCtrl.text = food
+          ? store.deliveryFee.toStringAsFixed(0)
+          : store.deliveryFee.toString();
+      _minOrderCtrl.text = food
+          ? store.minOrder.toStringAsFixed(0)
+          : store.minOrder.toString();
+      _deliveryTimeCtrl.text = store.deliveryTime.toString();
+      _isOpen = store.isOpen;
+      _deliveryMode = store.deliveryMode;
+      _savedWarehouseAddress = food ? null : _currentStoreAddress;
+
+      setState(() {
+        _scope = scope;
+        _store = store;
+        _coverUrl = results[0] as String?;
+        _logoCacheBuster = DateTime.now().millisecondsSinceEpoch;
+        _coverCacheBuster = _logoCacheBuster;
+        _branches = branches;
+        final selectedCount = previousScope?.storeId == store.id
+            ? math.max(_branchesVisible, _pageSize)
+            : _pageSize;
+        _branchesVisible = math.min(selectedCount, branches.length);
+        if (food) {
+          final payments = results[2] as List<Map<String, dynamic>>;
+          _windows = _normalizeWindows(
+            results[3] as List<Map<String, dynamic>>,
+          );
+          _sections = results[4] as List<Map<String, dynamic>>;
+          _ownerZones = results[5] as List<DeliveryZonePricingModel>;
+          _sectionsVisible = math.min(_pageSize, _sections.length);
+          for (final method in _paymentActive.keys.toList()) {
+            _paymentActive[method] = payments.any(
+              (row) => row['method'] == method && row['is_active'] == true,
+            );
+          }
+        }
+        _loading = false;
+      });
+    } catch (error) {
+      AppLogger.error('تعذر تحميل إعدادات المتجر', error);
+      if (!mounted || request != _loadRequest) return;
       setState(() {
         _error = 'فشل تحميل بيانات المتجر';
         _loading = false;
@@ -356,48 +349,11 @@ class _MerchantSettingsScreenState extends State<MerchantSettingsScreen>
     }
   }
 
-  Future<void> _load() async {
-    if (_isLoadingData) return;
-    _isLoadingData = true;
-    final mp = context.read<MerchantProvider>();
-    final merchant = mp.selectedMerchant;
-    try {
-      if (merchant == null) {
-        await _ensureMerchantAvailable();
-        return;
-      }
-      _currentMerchantId = merchant.id;
-      await _loadForMerchant(merchant.id);
-    } finally {
-      _isLoadingData = false;
-    }
-  }
-
-  void _attachMerchantProviderListener() {
-    final mp = context.read<MerchantProvider>();
-    _mpListenerRef = () {
-      if (!mounted) return;
-      final m = mp.selectedMerchant;
-      if (m != null && m.id != _currentMerchantId) {
-        _currentMerchantId = m.id;
-        // تأجيل التحميل حتى ينتهي الـ build
-        WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (mounted) _load();
-        });
-      }
-    };
-    mp.addListener(_mpListenerRef!);
-  }
+  bool _canEdit(MerchantStoreScope scope) =>
+      mounted && !_loading && identical(_scope, scope) && scope.isCurrent;
 
   @override
   void dispose() {
-    try {
-      final mp = context.read<MerchantProvider>();
-      if (_mpListenerRef != null) {
-        mp.removeListener(_mpListenerRef!);
-        _mpListenerRef = null;
-      }
-    } catch (_) {}
     _nameCtrl.dispose();
     _descCtrl.dispose();
     _phoneCtrl.dispose();
@@ -420,7 +376,8 @@ class _MerchantSettingsScreenState extends State<MerchantSettingsScreen>
   }
 
   Future<void> _pickAndUploadImage(String type) async {
-    if (_store == null) return;
+    final scope = _scope;
+    if (scope == null || !_canEdit(scope) || _saving) return;
 
     try {
       // احفظ الألوان قبل أي async gap
@@ -453,35 +410,16 @@ class _MerchantSettingsScreenState extends State<MerchantSettingsScreen>
       );
 
       // تحقق من mounted بعد العودة من picker
-      if (!mounted) return;
-      if (file == null) return;
+      if (!_canEdit(scope) || _saving || file == null) return;
 
       // إلغاء قص الصور على الويب والوندوز فقط
       if (kIsWeb || defaultTargetPlatform == TargetPlatform.windows) {
         final bytes = await file.readAsBytes();
-        if (!mounted) return;
+        if (!_canEdit(scope) || _saving) return;
         final pathParts = file.path.replaceAll('\\', '/').split('/');
         final fileName = file.name.isNotEmpty ? file.name : pathParts.last;
 
-        setState(() {
-          if (type == 'logo') {
-            _pendingLogoBytes = bytes;
-            _pendingLogoFileName = fileName;
-          } else {
-            _pendingCoverBytes = bytes;
-            _pendingCoverFileName = fileName;
-          }
-        });
-
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(
-              type == 'logo'
-                  ? 'تم تعيين الشعار. اضغط "حفظ التغييرات" لإتمام الرفع'
-                  : 'تم تعيين الغلاف. اضغط "حفظ التغييرات" لإتمام الرفع',
-            ),
-          ),
-        );
+        _previewStoreImage(type, bytes, fileName);
         return;
       }
 
@@ -533,33 +471,13 @@ class _MerchantSettingsScreenState extends State<MerchantSettingsScreen>
         // استخدم الصورة المقصوصة
         final bytes = await cropped.readAsBytes();
 
-        // تحقق من mounted بعد قراءة الملف
-        if (!mounted) return;
+        if (!_canEdit(scope) || _saving) return;
 
         // استخرج اسم الملف بشكل صحيح (يدعم Windows و Android)
         final pathParts = cropped.path.replaceAll('\\', '/').split('/');
         final fileName = pathParts.last;
 
-        // خزّن الصورة مؤقتاً لعرض المعاينة، والرفع يكون عند الضغط على "حفظ التغييرات"
-        setState(() {
-          if (type == 'logo') {
-            _pendingLogoBytes = bytes;
-            _pendingLogoFileName = fileName;
-          } else {
-            _pendingCoverBytes = bytes;
-            _pendingCoverFileName = fileName;
-          }
-        });
-
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(
-              type == 'logo'
-                  ? 'تم تعيين الشعار. اضغط "حفظ التغييرات" لإتمام الرفع'
-                  : 'تم تعيين الغلاف. اضغط "حفظ التغييرات" لإتمام الرفع',
-            ),
-          ),
-        );
+        _previewStoreImage(type, bytes, fileName);
       } on MissingPluginException catch (e) {
         // القص غير متوفر على المنصة - نلغي العملية
         AppLogger.warning(
@@ -620,13 +538,36 @@ class _MerchantSettingsScreenState extends State<MerchantSettingsScreen>
     }
   }
 
-  Future<_ImageUploadResult> _uploadPendingImagesConcurrently() async {
-    if (_store == null) return const _ImageUploadResult();
+  void _previewStoreImage(String type, Uint8List bytes, String fileName) {
+    final logo = type == 'logo';
+    setState(() {
+      if (logo) {
+        _pendingLogoBytes = bytes;
+        _pendingLogoFileName = fileName;
+      } else {
+        _pendingCoverBytes = bytes;
+        _pendingCoverFileName = fileName;
+      }
+    });
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          logo
+              ? 'تم تعيين الشعار. اضغط "حفظ التغييرات" لإتمام الرفع'
+              : 'تم تعيين الغلاف. اضغط "حفظ التغييرات" لإتمام الرفع',
+        ),
+      ),
+    );
+  }
 
+  Future<_ImageUploadResult> _uploadPendingImagesConcurrently(
+    MerchantStoreScope scope,
+  ) async {
+    scope.check();
     final logoFuture =
         (_pendingLogoBytes != null && _pendingLogoFileName != null)
         ? StoreService.uploadStoreImageV2(
-            storeId: _store!.id,
+            storeId: scope.storeId,
             bytes: _pendingLogoBytes!,
             fileName: _pendingLogoFileName!,
             type: 'logo',
@@ -636,7 +577,7 @@ class _MerchantSettingsScreenState extends State<MerchantSettingsScreen>
     final coverFuture =
         (_pendingCoverBytes != null && _pendingCoverFileName != null)
         ? StoreService.uploadStoreImageV2(
-            storeId: _store!.id,
+            storeId: scope.storeId,
             bytes: _pendingCoverBytes!,
             fileName: _pendingCoverFileName!,
             type: 'cover',
@@ -647,11 +588,146 @@ class _MerchantSettingsScreenState extends State<MerchantSettingsScreen>
     return _ImageUploadResult(logoUrl: results[0], coverUrl: results[1]);
   }
 
+  Future<void> _saveGeneralStoreInfo() async {
+    final scope = _scope;
+    final store = _store;
+    if (scope == null || store == null || !_canEdit(scope) || _saving) return;
+    final name = _nameCtrl.text.trim();
+    if (name.isEmpty) {
+      _showErrorSnackBar('يرجى كتابة اسم المتجر');
+      return;
+    }
+    final description = _descCtrl.text.trim();
+    final phone = _phoneCtrl.text.trim();
+    final contact = _currentStoreAddress;
+    final addressChanged = contact != _savedWarehouseAddress;
+    if (addressChanged &&
+        !(_addressFormKey.currentState?.validate() ??
+            _isAddressFieldsValid())) {
+      _showErrorSnackBar('يرجى إكمال المحافظة والمدينة والشارع لحفظ العنوان');
+      return;
+    }
+    final address = [
+      contact.governorate,
+      contact.city,
+      contact.area,
+      contact.street,
+      contact.landmark,
+    ].where((part) => part.isNotEmpty).join('، ');
+    final latitude = _storeLatitude;
+    final longitude = _storeLongitude;
+    final locationChanged =
+        latitude != null &&
+        longitude != null &&
+        (latitude != store.latitude || longitude != store.longitude);
+    final deliveryMode = _deliveryMode;
+    final ownDelivery = _isStoreDelivery;
+    final radiusText = _deliveryRadiusCtrl.text.trim();
+    final feeText = _deliveryFeeCtrl.text.trim();
+    final minOrderText = _minOrderCtrl.text.trim();
+    final timeText = _deliveryTimeCtrl.text.trim();
+    final radius = radiusText.isEmpty ? 7.0 : double.tryParse(radiusText);
+    final fee = feeText.isEmpty ? store.deliveryFee : double.tryParse(feeText);
+    final minOrder = minOrderText.isEmpty
+        ? store.minOrder
+        : double.tryParse(minOrderText);
+    final deliveryTime = timeText.isEmpty
+        ? store.deliveryTime
+        : int.tryParse(timeText);
+    if (minOrder != store.minOrder &&
+        (minOrder == null || !minOrder.isFinite || minOrder < 0)) {
+      _showErrorSnackBar('يرجى إدخال حد أدنى صحيح للطلب');
+      return;
+    }
+    final deliveryChanged =
+        deliveryMode != store.deliveryMode ||
+        radius != store.deliveryRadiusKm ||
+        fee != store.deliveryFee ||
+        deliveryTime != store.deliveryTime;
+    if (ownDelivery &&
+        deliveryChanged &&
+        (radius == null ||
+            !radius.isFinite ||
+            radius <= 0 ||
+            fee == null ||
+            !fee.isFinite ||
+            fee < 0 ||
+            deliveryTime == null ||
+            deliveryTime <= 0)) {
+      _showErrorSnackBar('يرجى إدخال نطاق ورسوم ووقت توصيل صحيحة');
+      return;
+    }
+    FocusScope.of(context).unfocus();
+    setState(() => _saving = true);
+    try {
+      final uploads = await _uploadPendingImagesConcurrently(scope);
+      if (!_canEdit(scope)) return;
+      final updated = await StoreService.updateStoreFieldsV2(
+        storeId: scope.storeId,
+        name: name,
+        description: description,
+        phone: phone != (store.phone ?? '').trim() ? phone : null,
+        governorate: addressChanged ? contact.governorate : null,
+        city: addressChanged ? contact.city : null,
+        area: addressChanged ? contact.area : null,
+        street: addressChanged ? contact.street : null,
+        landmark: addressChanged ? contact.landmark : null,
+        address: addressChanged ? address : null,
+        latitude: locationChanged ? latitude : null,
+        longitude: locationChanged ? longitude : null,
+        deliveryMode: deliveryMode != store.deliveryMode ? deliveryMode : null,
+        minOrder: minOrder != store.minOrder ? minOrder : null,
+        deliveryRadiusKm: ownDelivery && radius != store.deliveryRadiusKm
+            ? radius
+            : null,
+        deliveryFee: ownDelivery && fee != store.deliveryFee ? fee : null,
+        deliveryTime: ownDelivery && deliveryTime != store.deliveryTime
+            ? deliveryTime
+            : null,
+        imageUrl: uploads.logoUrl,
+        coverUrl: uploads.coverUrl,
+      );
+      if (!_canEdit(scope)) return;
+      _savedWarehouseAddress = contact;
+      _finishStoreSave(updated, uploads);
+    } catch (error) {
+      if (_canEdit(scope)) _showErrorSnackBar('فشل الحفظ: $error');
+    } finally {
+      if (_canEdit(scope)) setState(() => _saving = false);
+    }
+  }
+
+  _StoreAddressFields get _currentStoreAddress => (
+    governorate: _governorateCtrl.text.trim(),
+    city: _cityCtrl.text.trim(),
+    area: _areaCtrl.text.trim(),
+    street: _streetCtrl.text.trim(),
+    landmark: _landmarkCtrl.text.trim(),
+  );
+
+  void _finishStoreSave(StoreModel? updated, _ImageUploadResult uploads) {
+    setState(() {
+      _store = updated ?? _store;
+      if (uploads.logoUrl != null) {
+        _pendingLogoBytes = null;
+        _pendingLogoFileName = null;
+        _logoCacheBuster = DateTime.now().millisecondsSinceEpoch;
+      }
+      if (uploads.coverUrl != null) {
+        _coverUrl = uploads.coverUrl;
+        _pendingCoverBytes = null;
+        _pendingCoverFileName = null;
+        _coverCacheBuster = DateTime.now().millisecondsSinceEpoch;
+      }
+    });
+    _showSuccessSnackBar('تم حفظ التغييرات بنجاح ✓');
+  }
+
   Future<void> _save() async {
-    if (_store == null) return;
+    final scope = _scope;
+    if (scope == null || !_canEdit(scope) || _saving) return;
     final mp = context.read<MerchantProvider>();
-    final merchant = mp.selectedMerchant;
-    if (merchant == null) return;
+    final merchantId = scope.store.merchantId;
 
     // ✅ التحقق من فورم العنوان (Best practices: Form + TextFormField validators)
     final addressFormState = _addressFormKey.currentState;
@@ -693,7 +769,8 @@ class _MerchantSettingsScreenState extends State<MerchantSettingsScreen>
 
     setState(() => _saving = true);
     try {
-      final uploads = await _uploadPendingImagesConcurrently();
+      final uploads = await _uploadPendingImagesConcurrently(scope);
+      if (!_canEdit(scope)) return;
       final newLogoUrl = uploads.logoUrl;
       final newCoverUrl = uploads.coverUrl;
 
@@ -710,7 +787,7 @@ class _MerchantSettingsScreenState extends State<MerchantSettingsScreen>
 
       // تحديث جدول المتجر (stores)
       final storeUpdateFuture = StoreService.updateStoreFieldsV2(
-        storeId: _store!.id,
+        storeId: scope.storeId,
         name: _nameCtrl.text.trim(),
         description: _descCtrl.text.trim(),
         phone: _phoneCtrl.text.trim().isEmpty ? null : _phoneCtrl.text.trim(),
@@ -733,7 +810,7 @@ class _MerchantSettingsScreenState extends State<MerchantSettingsScreen>
       );
 
       final merchantUpdateFuture = MerchantService.updateMerchant(
-        merchantId: merchant.id,
+        merchantId: merchantId,
         storeName: _nameCtrl.text.trim(),
         address: addressText,
         storeDescription: _descCtrl.text.trim(),
@@ -741,45 +818,28 @@ class _MerchantSettingsScreenState extends State<MerchantSettingsScreen>
 
       final updated = await storeUpdateFuture;
       await merchantUpdateFuture;
+      if (!_canEdit(scope)) return;
 
       // حفظ طرق الدفع
       final paymentUpdateFutures = _paymentActive.entries.map((entry) {
         return StoreService.setStorePaymentMethod(
-          storeId: _store!.id,
+          storeId: scope.storeId,
           method: entry.key,
           isActive: entry.value,
         );
       }).toList();
       await Future.wait(paymentUpdateFutures);
+      if (!_canEdit(scope)) return;
 
       // تحديث بيانات التاجر في الـ Provider عشان التغييرات تظهر فوراً
-      await mp.fetchMerchantById(merchant.id);
-
-      // حدّث الـ state بالصور الجديدة وصفّر الحالات المعلّقة
-      setState(() {
-        _store = updated ?? _store;
-        if (newLogoUrl != null) {
-          _pendingLogoBytes = null;
-          _pendingLogoFileName = null;
-          _logoCacheBuster = DateTime.now().millisecondsSinceEpoch;
-        }
-        if (newCoverUrl != null) {
-          _coverUrl = newCoverUrl;
-          _pendingCoverBytes = null;
-          _pendingCoverFileName = null;
-          _coverCacheBuster = DateTime.now().millisecondsSinceEpoch;
-        }
-      });
-
-      if (mounted) {
-        _showSuccessSnackBar('تم حفظ التغييرات بنجاح ✓');
-      }
+      await mp.fetchMerchantById(merchantId);
+      if (_canEdit(scope)) _finishStoreSave(updated, uploads);
     } catch (e) {
-      if (mounted) {
+      if (_canEdit(scope)) {
         _showErrorSnackBar('فشل الحفظ: $e');
       }
     } finally {
-      if (mounted) setState(() => _saving = false);
+      if (_canEdit(scope)) setState(() => _saving = false);
     }
   }
 
@@ -809,7 +869,7 @@ class _MerchantSettingsScreenState extends State<MerchantSettingsScreen>
       );
     }
 
-    if (_store == null) {
+    if (_store == null || _scope?.isCurrent != true) {
       return Center(
         child: Column(
           mainAxisAlignment: MainAxisAlignment.center,
@@ -820,6 +880,10 @@ class _MerchantSettingsScreenState extends State<MerchantSettingsScreen>
           ],
         ),
       );
+    }
+
+    if (_scope?.usesFoodDashboard != true) {
+      return _buildWarehouseSettings();
     }
 
     _ensureTabController();
@@ -909,20 +973,90 @@ class _MerchantSettingsScreenState extends State<MerchantSettingsScreen>
     );
   }
 
-  Widget _buildShimmerSettings() {
-    return Padding(
-      padding: const EdgeInsets.all(16),
-      child: Column(
-        children: [
-          _shimmerBox(height: 48, radius: 12),
-          const SizedBox(height: 16),
-          _shimmerBox(height: 160, radius: 12),
-          const SizedBox(height: 12),
-          _shimmerBox(height: 200, radius: 12),
-          const SizedBox(height: 12),
-          _shimmerBox(height: 220, radius: 12),
-        ],
+  Widget _buildWarehouseSettings() {
+    final color = Theme.of(context).colorScheme;
+    return ResponsiveCenter(
+      maxWidth: 700,
+      child: Directionality(
+        textDirection: TextDirection.rtl,
+        child: RefreshIndicator(
+          onRefresh: _load,
+          child: ListView(
+            physics: const AlwaysScrollableScrollPhysics(),
+            padding: const EdgeInsets.only(bottom: 24),
+            children: [
+              _profileHeader(color),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    _card([
+                      _sectionTitle('معلومات المتجر العامة'),
+                      const SizedBox(height: 12),
+                      _textField(
+                        _nameCtrl,
+                        label: 'اسم المتجر',
+                        icon: Icons.storefront_outlined,
+                        enabled: !_saving,
+                      ),
+                      const SizedBox(height: 12),
+                      _textField(
+                        _descCtrl,
+                        label: 'وصف المتجر',
+                        icon: Icons.notes,
+                        maxLines: 3,
+                        enabled: !_saving,
+                      ),
+                    ]),
+                    const SizedBox(height: 16),
+                    _sectionTitle('معلومات التواصل والعنوان'),
+                    AbsorbPointer(
+                      absorbing: _saving,
+                      child: _card(_buildStoreContactFields()),
+                    ),
+                    const SizedBox(height: 16),
+                    _sectionTitle('إعدادات التوصيل'),
+                    _buildDeliverySettingsCard(),
+                    const SizedBox(height: 16),
+                    FilledButton.icon(
+                      onPressed: _saving ? null : _saveGeneralStoreInfo,
+                      icon: _saving
+                          ? const SizedBox(
+                              width: 18,
+                              height: 18,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            )
+                          : const Icon(Icons.save_outlined),
+                      label: Text(_saving ? 'جارٍ الحفظ...' : 'حفظ التغييرات'),
+                    ),
+                  ],
+                ),
+              ),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
+                child: _buildBranchesCard(title: 'فروع المتجر'),
+              ),
+            ],
+          ),
+        ),
       ),
+    );
+  }
+
+  Widget _buildShimmerSettings() {
+    return ListView(
+      padding: const EdgeInsets.all(16),
+      physics: const NeverScrollableScrollPhysics(),
+      children: [
+        _shimmerBox(height: 48, radius: 12),
+        const SizedBox(height: 16),
+        _shimmerBox(height: 160, radius: 12),
+        const SizedBox(height: 12),
+        _shimmerBox(height: 200, radius: 12),
+        const SizedBox(height: 12),
+        _shimmerBox(height: 220, radius: 12),
+      ],
     );
   }
 
@@ -976,55 +1110,7 @@ class _MerchantSettingsScreenState extends State<MerchantSettingsScreen>
                 ]),
                 const SizedBox(height: 16),
                 _sectionTitle('معلومات التواصل'),
-                _card([
-                  _textField(
-                    _phoneCtrl,
-                    label: 'رقم الهاتف',
-                    icon: Icons.phone,
-                    textInputAction: TextInputAction.next,
-                    onFieldSubmitted: () => FocusScope.of(context).nextFocus(),
-                  ),
-                  const SizedBox(height: 16),
-                  AddressLocationFormSection(
-                    userType: MapUserType.merchant,
-                    formType: AddressFormType.store,
-                    formKey: _addressFormKey,
-                    governorateController: _governorateCtrl,
-                    cityController: _cityCtrl,
-                    areaController: _areaCtrl,
-                    streetController: _streetCtrl,
-                    landmarkController: _landmarkCtrl,
-                    governorateFocus: _governorateFocus,
-                    cityFocus: _cityFocus,
-                    streetFocus: _streetFocus,
-                    position: _storeLatitude != null && _storeLongitude != null
-                        ? LatLng(_storeLatitude!, _storeLongitude!)
-                        : null,
-                    requirePosition: false,
-                    showMapPicker: true,
-                    onPositionChanged: (pos) {
-                      setState(() {
-                        _storeLatitude = pos?.latitude;
-                        _storeLongitude = pos?.longitude;
-                      });
-                    },
-                    onGovernorateChanged: _handleGovernorateSelection,
-                    onCityChanged: _handleCitySelection,
-                    governorateOptions: _hasOwnerZoneOptions
-                        ? _governorateOptions
-                        : null,
-                    cityOptions: _hasOwnerZoneOptions ? _cityOptions : null,
-                    areaOptions: _hasOwnerZoneOptions ? _areaOptions : null,
-                    summaryCity: _storeCity,
-                    summaryGovernorate: _storeGovernorate,
-                    // لا نحدّث LocationProvider هنا لأن ده موقع متجر.
-                    updateLocationProvider: false,
-                    refreshNearbyStores: false,
-                    // الافتراضي: يملأ المحافظة + المركز فقط.
-                    autofillAllFieldsFromMap: false,
-                    autofillGovernorateCityFromMap: false,
-                  ),
-                ]),
+                _card(_buildStoreContactFields()),
                 const SizedBox(height: 120),
               ],
             ),
@@ -1033,6 +1119,52 @@ class _MerchantSettingsScreenState extends State<MerchantSettingsScreen>
       ),
     );
   }
+
+  List<Widget> _buildStoreContactFields() => [
+    _textField(
+      _phoneCtrl,
+      label: 'رقم الهاتف',
+      icon: Icons.phone,
+      textInputAction: TextInputAction.next,
+      onFieldSubmitted: () => FocusScope.of(context).nextFocus(),
+    ),
+    const SizedBox(height: 16),
+    AddressLocationFormSection(
+      userType: MapUserType.merchant,
+      formType: AddressFormType.store,
+      formKey: _addressFormKey,
+      governorateController: _governorateCtrl,
+      cityController: _cityCtrl,
+      areaController: _areaCtrl,
+      streetController: _streetCtrl,
+      landmarkController: _landmarkCtrl,
+      governorateFocus: _governorateFocus,
+      cityFocus: _cityFocus,
+      streetFocus: _streetFocus,
+      position: _storeLatitude != null && _storeLongitude != null
+          ? LatLng(_storeLatitude!, _storeLongitude!)
+          : null,
+      requirePosition: false,
+      showMapPicker: true,
+      onPositionChanged: (position) {
+        setState(() {
+          _storeLatitude = position?.latitude;
+          _storeLongitude = position?.longitude;
+        });
+      },
+      onGovernorateChanged: _handleGovernorateSelection,
+      onCityChanged: _handleCitySelection,
+      governorateOptions: _hasOwnerZoneOptions ? _governorateOptions : null,
+      cityOptions: _hasOwnerZoneOptions ? _cityOptions : null,
+      areaOptions: _hasOwnerZoneOptions ? _areaOptions : null,
+      summaryCity: _storeCity,
+      summaryGovernorate: _storeGovernorate,
+      updateLocationProvider: false,
+      refreshNearbyStores: false,
+      autofillAllFieldsFromMap: false,
+      autofillGovernorateCityFromMap: false,
+    ),
+  ];
 
   Widget _buildDeliveryScheduleTab() {
     return RefreshIndicator(
@@ -1045,7 +1177,6 @@ class _MerchantSettingsScreenState extends State<MerchantSettingsScreen>
           const SizedBox(height: 16),
           _sectionTitle('مواعيد العمل'),
           _buildWorkingHoursCard(),
-
         ],
       ),
     );
@@ -1259,55 +1390,55 @@ class _MerchantSettingsScreenState extends State<MerchantSettingsScreen>
   }
 
   Widget _buildBranchesPaymentTab() {
-    final branchesLimit = math.min(_branchesVisible, _branches.length);
-    final branchesToShow = _branches.take(branchesLimit).toList();
-    final hasMoreBranches = _branches.length > branchesLimit;
     return RefreshIndicator(
       onRefresh: _load,
       child: ListView(
         padding: const EdgeInsets.fromLTRB(16, 16, 16, 100),
         children: [
           _sectionTitle('الفروع'),
-          _card([
-            if (_branches.isEmpty)
-              _buildEmptyBranchesState()
-            else ...[
-              ...branchesToShow.map((b) => _branchTile(b)),
-              if (hasMoreBranches) ...[
-                const SizedBox(height: 8),
-                Align(
-                  alignment: Alignment.centerLeft,
-                  child: OutlinedButton.icon(
-                    onPressed: () {
-                      setState(() {
-                        _branchesVisible = math.min(
-                          _branches.length,
-                          _branchesVisible + _pageSize,
-                        );
-                      });
-                    },
-                    icon: const Icon(Icons.expand_more),
-                    label: const Text('عرض المزيد'),
-                  ),
-                ),
-              ],
-              const SizedBox(height: 8),
-              Align(
-                alignment: Alignment.centerLeft,
-                child: OutlinedButton.icon(
-                  onPressed: _saving ? null : () => _showBranchDialog(),
-                  icon: const Icon(Icons.add_business),
-                  label: const Text('إضافة فرع'),
-                ),
-              ),
-            ],
-          ]),
+          _buildBranchesCard(),
           const SizedBox(height: 16),
           _sectionTitle('طرق الدفع'),
           _buildPaymentMethodsCard(),
         ],
       ),
     );
+  }
+
+  Widget _buildBranchesCard({String? title}) {
+    final branchesToShow = _branches.take(_branchesVisible);
+    return _card([
+      if (title != null) ...[_sectionTitle(title), const SizedBox(height: 8)],
+      if (_branches.isEmpty && title == null)
+        _buildEmptyBranchesState()
+      else ...[
+        if (_branches.isEmpty) const Text('لا توجد فروع مسجلة'),
+        for (final branch in branchesToShow) _branchTile(branch),
+        if (_branches.length > _branchesVisible)
+          Align(
+            alignment: AlignmentDirectional.centerEnd,
+            child: OutlinedButton.icon(
+              onPressed: () => setState(() {
+                _branchesVisible = math.min(
+                  _branches.length,
+                  _branchesVisible + _pageSize,
+                );
+              }),
+              icon: const Icon(Icons.expand_more),
+              label: const Text('عرض المزيد'),
+            ),
+          ),
+        const SizedBox(height: 8),
+        Align(
+          alignment: AlignmentDirectional.centerEnd,
+          child: OutlinedButton.icon(
+            onPressed: _saving ? null : () => _showBranchDialog(),
+            icon: const Icon(Icons.add_business),
+            label: const Text('إضافة فرع'),
+          ),
+        ),
+      ],
+    ]);
   }
 
   Widget _buildPaymentMethodsCard() {
@@ -1593,6 +1724,9 @@ class _MerchantSettingsScreenState extends State<MerchantSettingsScreen>
   // ====== UI Tiles for new entities ======
   Widget _branchTile(Map<String, dynamic> b) {
     final color = Theme.of(context).colorScheme;
+    final phone = b['phone']?.toString().trim() ?? '';
+    final position = _branchPosition(b);
+    final showContactDetails = _scope?.usesFoodDashboard == false;
     return Card(
       margin: const EdgeInsets.only(bottom: 8),
       elevation: 0,
@@ -1628,40 +1762,50 @@ class _MerchantSettingsScreenState extends State<MerchantSettingsScreen>
         ),
         subtitle: Padding(
           padding: const EdgeInsets.only(top: 4),
-          child: Row(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Icon(
-                Icons.location_on_outlined,
-                size: 14,
-                color: color.onSurfaceVariant.withValues(alpha: 0.6),
+              Row(
+                children: [
+                  Icon(
+                    Icons.location_on_outlined,
+                    size: 14,
+                    color: color.onSurfaceVariant.withValues(alpha: 0.6),
+                  ),
+                  const SizedBox(width: 4),
+                  Expanded(
+                    child: Text(
+                      b['address'] ?? 'لا يوجد عنوان',
+                      style: TextStyle(
+                        fontSize: 13,
+                        color: color.onSurfaceVariant,
+                      ),
+                    ),
+                  ),
+                ],
               ),
-              const SizedBox(width: 4),
-              Expanded(
-                child: Text(
-                  b['address'] ?? 'لا يوجد عنوان',
-                  style: TextStyle(fontSize: 13, color: color.onSurfaceVariant),
+              if (showContactDetails && phone.isNotEmpty) ...[
+                const SizedBox(height: 4),
+                Text(phone, textDirection: TextDirection.ltr),
+              ],
+              if (showContactDetails && position != null) ...[
+                const SizedBox(height: 4),
+                Text(
+                  _formatBranchPosition(position),
+                  textDirection: TextDirection.ltr,
                 ),
-              ),
+              ],
             ],
           ),
         ),
         trailing: PopupMenuButton<String>(
+          enabled: !_saving,
           icon: const Icon(Icons.more_vert, size: 20),
           onSelected: (value) async {
             if (value == 'edit') {
-              _showBranchDialog(branch: b);
+              await _showBranchDialog(branch: b);
             } else if (value == 'delete') {
-              final ok = await _confirm(context, 'حذف الفرع؟');
-              if (!ok) return;
-              setState(() => _saving = true);
-              try {
-                await StoreService.deleteStoreBranch(b['id'] as String);
-                setState(
-                  () => _branches.removeWhere((x) => x['id'] == b['id']),
-                );
-              } finally {
-                if (mounted) setState(() => _saving = false);
-              }
+              await _deleteBranch(b);
             }
           },
           itemBuilder: (context) => [
@@ -2075,185 +2219,84 @@ class _MerchantSettingsScreenState extends State<MerchantSettingsScreen>
   }
 
   Future<void> _showBranchDialog({Map<String, dynamic>? branch}) async {
-    if (_store == null) return;
-    final name = TextEditingController(text: branch?['name'] ?? '');
-    final address = TextEditingController(text: branch?['address'] ?? '');
-    final phone = TextEditingController(text: branch?['phone'] ?? '');
+    final scope = _scope;
+    if (scope == null || !_canEdit(scope) || _saving) return;
+    if (branch != null && branch['store_id'] != scope.storeId) return;
 
-    final isEdit = branch != null;
-    final saved =
-        await showModalBottomSheet<bool>(
-          context: context,
-          isScrollControlled: true,
-          useSafeArea: true,
-          backgroundColor: Colors.transparent,
-          builder: (ctx) {
-            final color = Theme.of(ctx).colorScheme;
-            final theme = Theme.of(ctx).textTheme;
-            return FractionallySizedBox(
-              heightFactor: 0.70,
-              child: Container(
-                decoration: BoxDecoration(
-                  color: color.surface,
-                  borderRadius: const BorderRadius.vertical(
-                    top: Radius.circular(20),
-                  ),
-                ),
-                child: Column(
-                  children: [
-                    // Header
-                    Container(
-                      padding: const EdgeInsets.all(16),
-                      decoration: BoxDecoration(
-                        border: Border(
-                          bottom: BorderSide(color: color.outlineVariant),
-                        ),
-                      ),
-                      child: Row(
-                        children: [
-                          Icon(
-                            isEdit ? Icons.edit : Icons.add_business,
-                            color: color.secondary,
-                          ),
-                          const SizedBox(width: 12),
-                          Text(
-                            isEdit ? 'تعديل الفرع' : 'إضافة فرع جديد',
-                            style: theme.titleLarge?.copyWith(
-                              fontWeight: FontWeight.bold,
-                            ),
-                          ),
-                          const Spacer(),
-                          IconButton(
-                            onPressed: () => Navigator.pop(ctx, false),
-                            icon: const Icon(Icons.close),
-                          ),
-                        ],
-                      ),
-                    ),
-                    // Content
-                    Expanded(
-                      child: SingleChildScrollView(
-                        padding: const EdgeInsets.all(16),
-                        child: Column(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            TextField(
-                              controller: name,
-                              decoration: const InputDecoration(
-                                labelText: 'اسم الفرع',
-                                hintText: 'مثال: الفرع الرئيسي',
-                                prefixIcon: Icon(Icons.store),
-                                border: OutlineInputBorder(),
-                              ),
-                              autofocus: !isEdit,
-                              textInputAction: TextInputAction.next,
-                              onSubmitted: (_) =>
-                                  FocusScope.of(ctx).nextFocus(),
-                            ),
-                            const SizedBox(height: 16),
-                            TextField(
-                              controller: address,
-                              decoration: const InputDecoration(
-                                labelText: 'العنوان',
-                                hintText: 'عنوان الفرع بالتفصيل',
-                                prefixIcon: Icon(Icons.location_on),
-                                border: OutlineInputBorder(),
-                              ),
-                              maxLines: 2,
-                              textInputAction: TextInputAction.next,
-                              onSubmitted: (_) =>
-                                  FocusScope.of(ctx).nextFocus(),
-                            ),
-                            const SizedBox(height: 16),
-                            TextField(
-                              controller: phone,
-                              decoration: const InputDecoration(
-                                labelText: 'رقم الهاتف (اختياري)',
-                                hintText: '01xxxxxxxxx',
-                                prefixIcon: Icon(Icons.phone),
-                                border: OutlineInputBorder(),
-                              ),
-                              keyboardType: TextInputType.phone,
-                              textInputAction: TextInputAction.done,
-                              onSubmitted: (_) => FocusScope.of(ctx).unfocus(),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                    // Footer
-                    SafeArea(
-                      top: false,
-                      child: Padding(
-                        padding: const EdgeInsets.all(16),
-                        child: Row(
-                          children: [
-                            Expanded(
-                              child: OutlinedButton(
-                                onPressed: () => Navigator.pop(ctx, false),
-                                child: const Text('إلغاء'),
-                              ),
-                            ),
-                            const SizedBox(width: 12),
-                            Expanded(
-                              child: FilledButton.icon(
-                                onPressed: () => Navigator.pop(ctx, true),
-                                icon: const Icon(Icons.check),
-                                label: const Text('حفظ'),
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            );
-          },
-        ) ??
-        false;
-    if (saved != true) return;
+    final draft = await showModalBottomSheet<_StoreBranchDraft>(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      showDragHandle: true,
+      builder: (_) => _StoreBranchSheet(
+        branch: branch,
+        showMapPicker: !scope.usesFoodDashboard,
+      ),
+    );
+    if (draft == null || !_canEdit(scope) || _saving) return;
 
     setState(() => _saving = true);
     try {
-      if (isEdit) {
-        final updated = await StoreService.updateStoreBranch(
-          branch['id'] as String,
-          {
-            'name': name.text.trim(),
-            'address': address.text.trim(),
-            'phone': phone.text.trim(),
-          }..removeWhere((k, v) => v == null || (v is String && v.isEmpty)),
+      if (branch != null) {
+        final updated =
+            await StoreService.updateStoreBranch(branch['id'] as String, {
+              'name': draft.name,
+              'address': draft.address,
+              'phone': draft.phone,
+              'latitude': draft.position?.latitude,
+              'longitude': draft.position?.longitude,
+            });
+        if (updated == null || !_canEdit(scope)) return;
+        final index = _branches.indexWhere(
+          (item) => item['id'] == branch['id'],
         );
-        if (updated != null) {
-          final idx = _branches.indexWhere((x) => x['id'] == branch['id']);
-          if (idx >= 0) setState(() => _branches[idx] = updated);
-        }
+        if (index >= 0) setState(() => _branches[index] = updated);
       } else {
         final added = await StoreService.addStoreBranch(
-          storeId: _store!.id,
-          name: name.text.trim(),
-          address: address.text.trim(),
-          phone: phone.text.trim().isEmpty ? null : phone.text.trim(),
+          storeId: scope.storeId,
+          name: draft.name,
+          address: draft.address,
+          phone: draft.phone,
+          latitude: draft.position?.latitude,
+          longitude: draft.position?.longitude,
         );
-        if (added != null) {
-          setState(() {
-            _branches.insert(0, added);
-            _branchesVisible = math.min(
-              _branches.length,
-              math.max(_branchesVisible, _pageSize),
-            );
-          });
-        }
+        if (added == null || !_canEdit(scope)) return;
+        setState(() {
+          _branches.insert(0, added);
+          _branchesVisible = math.min(
+            _branches.length,
+            math.max(_branchesVisible, _pageSize),
+          );
+        });
       }
-    } catch (e) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text('فشل حفظ الفرع: $e')));
+    } catch (error) {
+      if (_canEdit(scope)) _showErrorSnackBar('فشل حفظ الفرع: $error');
     } finally {
-      if (mounted) setState(() => _saving = false);
+      if (_canEdit(scope)) setState(() => _saving = false);
+    }
+  }
+
+  Future<void> _deleteBranch(Map<String, dynamic> branch) async {
+    final scope = _scope;
+    if (scope == null ||
+        !_canEdit(scope) ||
+        _saving ||
+        branch['store_id'] != scope.storeId) {
+      return;
+    }
+    final confirmed = await _confirm(context, 'حذف الفرع؟');
+    if (!confirmed || !_canEdit(scope) || _saving) return;
+    setState(() => _saving = true);
+    try {
+      final branchId = branch['id'] as String;
+      await StoreService.deleteStoreBranch(branchId);
+      if (_canEdit(scope)) {
+        setState(() => _branches.removeWhere((item) => item['id'] == branchId));
+      }
+    } catch (error) {
+      if (_canEdit(scope)) _showErrorSnackBar('فشل حذف الفرع: $error');
+    } finally {
+      if (_canEdit(scope)) setState(() => _saving = false);
     }
   }
 
@@ -3193,7 +3236,7 @@ class _MerchantSettingsScreenState extends State<MerchantSettingsScreen>
           icon: Icons.radar_outlined,
           focusNode: _deliveryRadiusFocus,
           errorText: _deliveryRadiusError,
-          enabled: !disable,
+          enabled: !_saving && !disable,
           keyboardType: const TextInputType.numberWithOptions(decimal: true),
           helperText: disable
               ? 'يتم تحديد نطاق التوصيل من التطبيق تلقائياً (القيمة الافتراضية: 7 كم)'
@@ -3212,7 +3255,8 @@ class _MerchantSettingsScreenState extends State<MerchantSettingsScreen>
           _minOrderCtrl,
           label: 'الحد الأدنى للطلب (جنيه)',
           icon: Icons.shopping_cart_outlined,
-          keyboardType: TextInputType.number,
+          enabled: !_saving,
+          keyboardType: const TextInputType.numberWithOptions(decimal: true),
           helperText: 'الحد الأدنى لقيمة الطلب (مثال: 50 جنيه)',
           helperMaxLines: 1,
           textInputAction: TextInputAction.next,
@@ -3223,7 +3267,7 @@ class _MerchantSettingsScreenState extends State<MerchantSettingsScreen>
           _deliveryFeeCtrl,
           label: 'رسوم التوصيل (جنيه)',
           icon: Icons.local_shipping_outlined,
-          enabled: !disable,
+          enabled: !_saving && !disable,
           keyboardType: const TextInputType.numberWithOptions(decimal: true),
           helperText: disable
               ? 'يتم احتساب رسوم التوصيل من التطبيق تلقائياً'
@@ -3237,7 +3281,7 @@ class _MerchantSettingsScreenState extends State<MerchantSettingsScreen>
           _deliveryTimeCtrl,
           label: 'وقت التوصيل المتوقع (دقيقة)',
           icon: Icons.access_time_outlined,
-          enabled: !disable,
+          enabled: !_saving && !disable,
           keyboardType: TextInputType.number,
           helperText: disable
               ? 'فريق التوصيل في التطبيق يحدد الوقت'
@@ -3249,8 +3293,6 @@ class _MerchantSettingsScreenState extends State<MerchantSettingsScreen>
       ],
     );
   }
-
-
 
   Widget _buildDeliveryModeSelector() {
     final theme = Theme.of(context).textTheme;
@@ -3378,16 +3420,18 @@ class _MerchantSettingsScreenState extends State<MerchantSettingsScreen>
     final coverUrl = _coverUrl;
     // أضف timestamp لكسر الكاش وإجبار إعادة التحميل
     final logoKey = logoUrl != null && logoUrl.isNotEmpty
-        ? ValueKey('logo_${logoUrl}_${DateTime.now().millisecondsSinceEpoch}')
+        ? ValueKey('logo_${logoUrl}_$_logoCacheBuster')
         : null;
     final coverKey = coverUrl != null && coverUrl.isNotEmpty
-        ? ValueKey('cover_${coverUrl}_${DateTime.now().millisecondsSinceEpoch}')
+        ? ValueKey('cover_${coverUrl}_$_coverCacheBuster')
         : null;
 
     // احسب الارتفاع بناءً على نسبة 16:9
-    final screenWidth = MediaQuery.of(context).size.width;
+    final screenWidth = math.min(MediaQuery.sizeOf(context).width, 700.0);
     final coverHeight = (screenWidth * 9) / 16; // نسبة 16:9
-    final totalHeight = coverHeight + 30; // زيادة الارتفاع ليشمل الشعار المتداخل بالكامل لحل مشكلة النقر
+    final totalHeight =
+        coverHeight +
+        30; // زيادة الارتفاع ليشمل الشعار المتداخل بالكامل لحل مشكلة النقر
 
     return SizedBox(
       height: totalHeight,
@@ -3603,4 +3647,217 @@ class _ImageUploadResult {
   final String? coverUrl;
 
   const _ImageUploadResult({this.logoUrl, this.coverUrl});
+}
+
+typedef _StoreBranchDraft = ({
+  String name,
+  String address,
+  String? phone,
+  LatLng? position,
+});
+
+typedef _StoreAddressFields = ({
+  String governorate,
+  String city,
+  String area,
+  String street,
+  String landmark,
+});
+
+LatLng? _branchPosition(Map<String, dynamic>? branch) {
+  final latitude = double.tryParse(branch?['latitude']?.toString() ?? '');
+  final longitude = double.tryParse(branch?['longitude']?.toString() ?? '');
+  if (latitude == null ||
+      longitude == null ||
+      !latitude.isFinite ||
+      !longitude.isFinite) {
+    return null;
+  }
+  return LatLng(latitude, longitude);
+}
+
+String _formatBranchPosition(LatLng position) =>
+    '${position.latitude.toStringAsFixed(5)}, ${position.longitude.toStringAsFixed(5)}';
+
+class _StoreBranchSheet extends StatefulWidget {
+  const _StoreBranchSheet({required this.branch, required this.showMapPicker});
+
+  final Map<String, dynamic>? branch;
+  final bool showMapPicker;
+
+  @override
+  State<_StoreBranchSheet> createState() => _StoreBranchSheetState();
+}
+
+class _StoreBranchSheetState extends State<_StoreBranchSheet> {
+  final _formKey = GlobalKey<FormState>();
+  late final TextEditingController _name;
+  late final TextEditingController _address;
+  late final TextEditingController _phone;
+  LatLng? _position;
+
+  @override
+  void initState() {
+    super.initState();
+    final branch = widget.branch;
+    _name = TextEditingController(text: branch?['name']?.toString());
+    _address = TextEditingController(text: branch?['address']?.toString());
+    _phone = TextEditingController(text: branch?['phone']?.toString());
+    _position = _branchPosition(branch);
+  }
+
+  @override
+  void dispose() {
+    _name.dispose();
+    _address.dispose();
+    _phone.dispose();
+    super.dispose();
+  }
+
+  Future<void> _pickPosition() async {
+    FocusScope.of(context).unfocus();
+    final result = await Navigator.of(context).push<Map<String, dynamic>>(
+      MaterialPageRoute(
+        builder: (_) => AdvancedMapScreen(
+          userType: MapUserType.merchant,
+          actionType: MapActionType.pickLocation,
+          initialPosition: _position,
+        ),
+      ),
+    );
+    if (!mounted || result?['position'] is! LatLng) return;
+    setState(() => _position = result!['position'] as LatLng);
+    final address = result?['address'];
+    if (_address.text.trim().isEmpty && address is String) {
+      _address.text = address;
+    }
+  }
+
+  void _submit() {
+    if (_formKey.currentState?.validate() != true) return;
+    final phone = _phone.text.trim();
+    Navigator.of(context).pop<_StoreBranchDraft>((
+      name: _name.text.trim(),
+      address: _address.text.trim(),
+      phone: phone.isEmpty ? null : phone,
+      position: _position,
+    ));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final position = _position;
+    return Directionality(
+      textDirection: TextDirection.rtl,
+      child: Padding(
+        padding: EdgeInsets.only(
+          bottom: MediaQuery.viewInsetsOf(context).bottom,
+        ),
+        child: SafeArea(
+          top: false,
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+            child: Form(
+              key: _formKey,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Text(
+                    widget.branch == null ? 'إضافة فرع جديد' : 'تعديل الفرع',
+                    style: theme.textTheme.titleLarge,
+                  ),
+                  const SizedBox(height: 16),
+                  TextFormField(
+                    controller: _name,
+                    decoration: const InputDecoration(
+                      labelText: 'اسم الفرع',
+                      prefixIcon: Icon(Icons.store_outlined),
+                      border: OutlineInputBorder(),
+                    ),
+                    textInputAction: TextInputAction.next,
+                    validator: (value) => value?.trim().isNotEmpty == true
+                        ? null
+                        : 'يرجى كتابة اسم الفرع',
+                  ),
+                  const SizedBox(height: 12),
+                  TextFormField(
+                    controller: _address,
+                    decoration: const InputDecoration(
+                      labelText: 'العنوان',
+                      prefixIcon: Icon(Icons.location_on_outlined),
+                      border: OutlineInputBorder(),
+                    ),
+                    textInputAction: TextInputAction.next,
+                    validator: (value) => value?.trim().isNotEmpty == true
+                        ? null
+                        : 'يرجى كتابة عنوان الفرع',
+                  ),
+                  const SizedBox(height: 12),
+                  TextFormField(
+                    controller: _phone,
+                    decoration: const InputDecoration(
+                      labelText: 'رقم الهاتف (اختياري)',
+                      prefixIcon: Icon(Icons.phone_outlined),
+                      border: OutlineInputBorder(),
+                    ),
+                    keyboardType: TextInputType.phone,
+                    textInputAction: TextInputAction.done,
+                  ),
+                  if (widget.showMapPicker) ...[
+                    const SizedBox(height: 12),
+                    OutlinedButton.icon(
+                      onPressed: _pickPosition,
+                      icon: const Icon(Icons.map_outlined),
+                      label: Text(
+                        position == null
+                            ? 'تحديد موقع الفرع على الخريطة'
+                            : 'تغيير موقع الفرع على الخريطة',
+                      ),
+                    ),
+                    if (position != null)
+                      Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              _formatBranchPosition(position),
+                              textDirection: TextDirection.ltr,
+                              textAlign: TextAlign.right,
+                            ),
+                          ),
+                          IconButton(
+                            tooltip: 'إزالة إحداثيات الفرع',
+                            onPressed: () => setState(() => _position = null),
+                            icon: const Icon(Icons.close),
+                          ),
+                        ],
+                      ),
+                  ],
+                  const SizedBox(height: 16),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: OutlinedButton(
+                          onPressed: () => Navigator.of(context).pop(),
+                          child: const Text('إلغاء'),
+                        ),
+                      ),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: FilledButton.icon(
+                          onPressed: _submit,
+                          icon: const Icon(Icons.check),
+                          label: const Text('حفظ'),
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
 }

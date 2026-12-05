@@ -3,8 +3,8 @@ import 'package:flutter/material.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:ell_tall_market/services/permission_service.dart';
 import '../../services/import_service.dart';
+import '../../services/merchant_store_scope.dart';
 import '../../core/logger.dart';
-import '../../services/store_service.dart';
 import '../../services/category_service.dart';
 import 'package:ell_tall_market/utils/responsive_helper.dart';
 
@@ -34,7 +34,6 @@ class _ImportProductsScreenState extends State<ImportProductsScreen> {
     'name': 'الاسم',
     'price': 'السعر',
     'description': 'الوصف',
-    'stock_quantity': 'المخزون',
     'section_name': 'القسم',
     'custom_fields': 'المواصفات الفنية',
     'variants_column': 'الخصائص',
@@ -494,8 +493,6 @@ class _ImportProductsScreenState extends State<ImportProductsScreen> {
         return 'السعر';
       case 'description':
         return 'الوصف';
-      case 'stock_quantity':
-        return 'المخزون';
       case 'section_name':
         return 'القسم';
       case 'custom_fields':
@@ -570,20 +567,9 @@ class _ImportProductsScreenState extends State<ImportProductsScreen> {
 
     try {
       // Fetch store data to get the default category
-      final store = await StoreService.getStoreById(widget.storeId);
-
-      if (store == null) {
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(
-              content: Text('لم يتم العثور على بيانات المتجر'),
-              backgroundColor: Colors.red,
-            ),
-          );
-        }
-        setState(() => _isImporting = false);
-        return;
-      }
+      final scope = await MerchantStoreScope.require(storeId: widget.storeId);
+      scope.checkRestaurant();
+      final store = scope.store;
 
       if (store.category == null || store.category!.isEmpty) {
         if (mounted) {

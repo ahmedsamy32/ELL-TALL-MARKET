@@ -139,7 +139,7 @@ class ProductCard extends StatelessWidget {
                     ),
                   ),
                   // تنبيه آخر قطع - يمين (فقط عند وجود مخزون قليل)
-                  if (isAvailable && product.stockQuantity < 10)
+                  if (!product.isRestaurantItem && isAvailable && product.stockQuantity < 10)
                     Positioned(
                       top: 6,
                       right: 6,

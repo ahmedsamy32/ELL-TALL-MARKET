@@ -79,7 +79,7 @@ class UniversalSearchService {
 
       var dbQuery = _supabase
           .from('products')
-          .select()
+          .select('*, stores(name, fulfillment_type)')
           .eq('is_active', true)
           .or('name.ilike.$searchPattern,description.ilike.$searchPattern');
 

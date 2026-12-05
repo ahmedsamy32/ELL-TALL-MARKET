@@ -110,6 +110,8 @@ class CartService {
                 merchant_id,
                 min_order,
                 delivery_mode,
+                fulfillment_type,
+                is_accepting_orders,
                 delivery_fee,
                 latitude,
                 longitude,
@@ -201,9 +203,13 @@ class CartService {
       final storeName = (store?['name'] as String?)?.trim().isNotEmpty == true
           ? store!['name'].toString()
           : 'المتجر';
+      final isRestaurant = store?['fulfillment_type'] == 'restaurant';
       final isOpen = store?['is_open'] as bool? ?? true;
       final isActive = store?['is_active'] as bool? ?? true;
 
+      if (isRestaurant && store?['is_accepting_orders'] == false) {
+        throw Exception('عذراً، $storeName أوقف استقبال الطلبات مؤقتاً');
+      }
       if (!isOpen || !isActive) {
         throw Exception('عذراً، $storeName مغلق حالياً');
       }
@@ -281,7 +287,7 @@ class CartService {
         }
       }
 
-      final int maxStock = variantStock ?? (product['stock_quantity'] as int? ?? 0);
+      final maxStock = isRestaurant ? null : variantStock ?? (product['stock_quantity'] as int? ?? 0);
 
       // حساب سعر الإضافات إن وُجدت
       double addonsPrice = 0.0;
@@ -296,7 +302,7 @@ class CartService {
       final singleItemPrice = basePrice + addonsPrice;
 
       // تحقق من توفر الكمية المطلوبة للمرة الأولى
-      if (quantity > maxStock) {
+      if (maxStock != null && quantity > maxStock) {
         throw Exception('الكمية المطلوبة تتجاوز المخزون المتاح');
       }
 
@@ -305,7 +311,7 @@ class CartService {
         final newQuantity = (existingItem['quantity'] as int) + quantity;
 
         // التحقق من توفر الكمية الجديدة
-        if (newQuantity > maxStock) {
+        if (maxStock != null && newQuantity > maxStock) {
           throw Exception('الكمية المطلوبة تتجاوز المخزون المتاح');
         }
 
@@ -394,12 +400,17 @@ class CartService {
       // التحقق من ملكية العنصر للمستخدم
       final cartItem = await _supabase
           .from('cart_items')
-          .select('*, carts!inner(user_id), products(stock_quantity, variants)')
+          .select('*, carts!inner(user_id), products(stock_quantity, in_stock, is_active, variants, stores(fulfillment_type, is_accepting_orders))')
           .eq('id', cartItemId)
           .eq('carts.user_id', userId)
           .single();
 
       final productMap = cartItem['products'] as Map<String, dynamic>?;
+      final store = productMap?['stores'] as Map<String, dynamic>?;
+      final isRestaurant = store?['fulfillment_type'] == 'restaurant';
+      if (isRestaurant && (productMap?['is_active'] != true || productMap?['in_stock'] != true || store?['is_accepting_orders'] == false)) {
+        throw Exception('الصنف أو المطعم غير متاح حالياً');
+      }
       final productStock = productMap?['stock_quantity'] as int? ?? 0;
       final productVariants = productMap?['variants'] as List<dynamic>?;
       final selectedOptions = cartItem['selected_options'] as Map<String, dynamic>?;
@@ -451,7 +462,7 @@ class CartService {
       }
 
       // التحقق من توفر الكمية
-      if (newQuantity > maxStock) {
+      if (!isRestaurant && newQuantity > maxStock) {
         throw Exception(
           'الكمية المطلوبة تتجاوز المخزون المتاح ($maxStock)',
         );
@@ -607,22 +618,24 @@ class CartService {
       final issues = <Map<String, dynamic>>[];
 
       for (final item in items) {
-        final product = item['products'];
+        final product = item['products'] as Map<String, dynamic>?;
         final requestedQty = item['quantity'] as int;
-        final availableStock = product['stock_quantity'] as int;
-        final isActive = product['is_active'] as bool;
+        final availableStock = product?['stock_quantity'] as int? ?? 0;
+        final store = product?['stores'] as Map<String, dynamic>?;
+        final isRestaurant = store?['fulfillment_type'] == 'restaurant';
+        final isActive = product?['is_active'] == true;
 
-        if (!isActive) {
+        if (!isActive || (isRestaurant && product?['in_stock'] != true)) {
           issues.add({
             'type': 'inactive_product',
-            'product_name': product['name'],
+            'product_name': product?['name'],
             'message': 'المنتج غير متاح حالياً',
             'cart_item_id': item['id'],
           });
-        } else if (requestedQty > availableStock) {
+        } else if (!isRestaurant && requestedQty > availableStock) {
           issues.add({
             'type': 'insufficient_stock',
-            'product_name': product['name'],
+            'product_name': product?['name'],
             'requested': requestedQty,
             'available': availableStock,
             'message': 'الكمية المطلوبة تتجاوز المخزون المتاح',
@@ -811,6 +824,8 @@ class CartService {
               id,
               name,
               delivery_mode,
+              fulfillment_type,
+              is_accepting_orders,
               is_open,
               is_active
             )

@@ -523,7 +523,8 @@ class _LoginScreenState extends State<LoginScreen> {
     }
   }
 
-  Future<void> _handleGoogleLogin() async {
+  Future<void> _handleGoogleLogin({bool useBrowser = false}) async {
+    if (!mounted || _isLoading) return;
     setState(() => _isLoading = true);
 
     try {
@@ -532,14 +533,14 @@ class _LoginScreenState extends State<LoginScreen> {
         listen: false,
       );
 
-      final useOAuth = kIsWeb || 
+      final useOAuth = useBrowser || kIsWeb ||
           defaultTargetPlatform == TargetPlatform.windows || 
           defaultTargetPlatform == TargetPlatform.linux || 
           defaultTargetPlatform == TargetPlatform.macOS;
 
       if (useOAuth) {
         // --- Web & Desktop Flow (OAuth Redirect/Popup) ---
-        final launched = await authProvider.signInWithGoogle();
+        final launched = await authProvider.signInWithGoogle(useBrowser: useBrowser);
 
         if (!mounted) return;
 
@@ -598,7 +599,13 @@ class _LoginScreenState extends State<LoginScreen> {
         } else {
           SnackBarHelper.showError(
             context,
-            authProvider.errorMessage ?? '❌ فشل تسجيل الدخول بجوجل',
+            authProvider.errorMessage ?? 'تعذر تسجيل الدخول عبر Google.',
+            action: defaultTargetPlatform == TargetPlatform.android
+                ? SnackBarAction(
+                    label: 'عبر المتصفح',
+                    onPressed: () => _handleGoogleLogin(useBrowser: true),
+                  )
+                : null,
           );
         }
       }

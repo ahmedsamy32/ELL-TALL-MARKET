@@ -1,8 +1,9 @@
 library;
+
 import 'package:flutter/material.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
-import '../services/google_signin_service.dart';
 import '../core/logger.dart';
+import '../services/google_signin_service.dart';
 
 class GoogleSignInButton extends StatefulWidget {
   final VoidCallback? onSuccess;
@@ -44,21 +45,16 @@ class _GoogleSignInButtonState extends State<GoogleSignInButton> {
       } else {
         // فشل تسجيل الدخول
         if (widget.onError != null) {
-          widget.onError!('فشل في تسجيل الدخول مع Google');
+          widget.onError!('لم يكتمل تسجيل الدخول عبر Google.');
         }
       }
-    } catch (e) {
-      // خطأ في تسجيل الدخول
-      if (widget.onError != null) {
-        widget.onError!('خطأ: $e');
-      }
+    } catch (_) {
+      const message = 'تعذر تسجيل الدخول عبر Google.';
+      widget.onError?.call(message);
 
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text('خطأ في تسجيل الدخول: $e'),
-            backgroundColor: Colors.red,
-          ),
+          SnackBar(content: const Text(message), backgroundColor: Colors.red),
         );
       }
     } finally {

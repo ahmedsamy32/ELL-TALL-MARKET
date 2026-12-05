@@ -516,75 +516,61 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
     return storesOutOfRange;
   }
 
-  Future<List<String>?> _getClosedStoresForOrder(
-    CartProvider cartProvider,
-  ) async {
+  Future<({List<String> closedStores, List<String> unavailableItems})?>
+  _getStoreCheckoutAvailability(CartProvider cartProvider) async {
+    final itemsByStore = <String, Map<String, String>>{};
+    for (final item in cartProvider.cartItems) {
+      final product = item['product'] as Map<String, dynamic>?;
+      final storeId = (item['store_id'] ?? product?['store_id']) as String?;
+      final productId = (item['product_id'] ?? product?['id']) as String?;
+      if (storeId == null || productId == null) return null;
+      final storeItems = itemsByStore.putIfAbsent(storeId, () => {});
+      storeItems[productId] = (product?['name'] ?? item['product_name'] ?? 'صنف').toString();
+    }
+
     final closedStores = <String>[];
-    final processedStores = <String>{};
-    final storeCache = <String, Map<String, dynamic>>{};
-
+    final unavailableItems = <String>[];
     try {
-      for (var item in cartProvider.cartItems) {
-        final product = item['product'] as Map<String, dynamic>?;
-        final store = product?['stores'] as Map<String, dynamic>?;
-
-        final storeId =
-            (store?['id'] ?? item['store_id'] ?? product?['store_id'])
-                ?.toString()
-                .trim() ??
-            '';
-        if (storeId.isEmpty || processedStores.contains(storeId)) continue;
-        processedStores.add(storeId);
-
-        var storeName = (store?['name']?.toString().trim().isNotEmpty ?? false)
-            ? store!['name'].toString().trim()
-            : 'متجر غير معروف';
-
-        bool? isOpen = store?['is_open'] as bool?;
-        bool? isActive = store?['is_active'] as bool?;
-
-        if (isOpen == null ||
-            isActive == null ||
-            storeName == 'متجر غير معروف') {
-          if (!storeCache.containsKey(storeId)) {
-            final storeRow = await _supabase
-                .from('stores')
-                .select('name, is_open, is_active')
-                .eq('id', storeId)
-                .maybeSingle();
-            storeCache[storeId] = {
-              'name': storeRow?['name'],
-              'is_open': storeRow?['is_open'],
-              'is_active': storeRow?['is_active'],
-            };
-          }
-
-          final cached = storeCache[storeId]!;
-          final cachedName = (cached['name'] ?? '').toString().trim();
-          if (storeName == 'متجر غير معروف' && cachedName.isNotEmpty) {
-            storeName = cachedName;
-          }
-          isOpen = isOpen ?? (cached['is_open'] as bool?);
-          isActive = isActive ?? (cached['is_active'] as bool?);
-        }
-
-        if (isOpen == false || isActive == false) {
+      for (final entry in itemsByStore.entries) {
+        final storeId = entry.key;
+        final store = await _supabase
+            .from('stores')
+            .select('name, is_open, is_active, fulfillment_type, is_accepting_orders')
+            .eq('id', storeId)
+            .maybeSingle();
+        if (store == null) return null;
+        final restaurant = store['fulfillment_type'] == 'restaurant';
+        final paused = restaurant && store['is_accepting_orders'] != true;
+        final storeName = store['name'] as String? ?? 'المتجر';
+        if (store['is_open'] != true || store['is_active'] != true || paused) {
           closedStores.add(storeName);
           continue;
         }
-
         final wallet = await StoreWalletService.getOrCreateWallet(storeId);
         final balance = (wallet?['balance'] as num?)?.toDouble();
         if (balance != null && balance <= _storeWalletCloseThreshold) {
           closedStores.add(storeName);
+          continue;
+        }
+        if (restaurant) {
+          final availableRows = await _supabase
+              .from('products')
+              .select('id')
+              .eq('store_id', storeId)
+              .eq('in_stock', true)
+              .eq('is_active', true)
+              .inFilter('id', entry.value.keys.toList());
+          final availableIds = availableRows.map((row) => row['id']).toSet();
+          unavailableItems.addAll(
+            entry.value.entries.where((item) => !availableIds.contains(item.key)).map((item) => item.value),
+          );
         }
       }
-    } catch (e) {
-      AppLogger.error('❌ فشل التحقق من حالة المتاجر', e);
+      return (closedStores: closedStores, unavailableItems: unavailableItems);
+    } catch (error) {
+      AppLogger.error('فشل التحقق من توفر المتجر والأصناف', error);
       return null;
     }
-
-    return closedStores;
   }
 
   // تطبيق الكوبون
@@ -3613,8 +3599,9 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
         return;
       }
 
-      final closedStores = await _getClosedStoresForOrder(cartProvider);
-      if (closedStores == null) {
+      final availability = await _getStoreCheckoutAvailability(cartProvider);
+      if (!mounted) return;
+      if (availability == null) {
         (messenger ?? fallbackMessenger).showSnackBar(
           const SnackBar(
             content: Text('تعذر التحقق من حالة المتاجر حالياً'),
@@ -3625,6 +3612,17 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
         return;
       }
 
+      if (availability.unavailableItems.isNotEmpty) {
+        (messenger ?? fallbackMessenger).showSnackBar(
+          SnackBar(
+            content: Text('نفدت بعض أصناف المطعم: ${availability.unavailableItems.join('، ')}'),
+            backgroundColor: Colors.red,
+          ),
+        );
+        setState(() => _swipeValue = 0.0);
+        return;
+      }
+      final closedStores = availability.closedStores;
       if (closedStores.isNotEmpty) {
         if (!mounted) return;
         showDialog(

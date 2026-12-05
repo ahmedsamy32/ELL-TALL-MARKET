@@ -3,6 +3,7 @@ library;
 import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/scheduler.dart';
+import 'package:google_sign_in/google_sign_in.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import '../models/profile_model.dart';
 import '../services/supabase_service.dart';
@@ -560,24 +561,27 @@ class SupabaseProvider with ChangeNotifier {
     }
   }
 
-  /// Sign in with Google using Supabase Auth (Native flow on Mobile, OAuth on Web/Desktop)
-  Future<bool> signInWithGoogle({String userType = 'client'}) async {
+  /// Uses native sign-in on mobile and Supabase OAuth for browser sign-in.
+  Future<bool> signInWithGoogle({
+    String userType = 'client',
+    bool useBrowser = false,
+  }) async {
     _isLoading = true;
     _error = null;
     notifyListeners();
 
     try {
-      final useOAuth = kIsWeb || 
-          defaultTargetPlatform == TargetPlatform.windows || 
-          defaultTargetPlatform == TargetPlatform.linux || 
+      final useOAuth =
+          useBrowser ||
+          kIsWeb ||
+          defaultTargetPlatform == TargetPlatform.windows ||
+          defaultTargetPlatform == TargetPlatform.linux ||
           defaultTargetPlatform == TargetPlatform.macOS;
 
       if (useOAuth) {
-        AppLogger.info('🔄 Starting OAuth Google Sign In for userType: $userType on $defaultTargetPlatform');
-        
+        AppLogger.info('Starting Google OAuth for $userType.');
         final launched = await Supabase.instance.client.auth.signInWithOAuth(
           OAuthProvider.google,
-          // Redirect callback URL configured on Supabase Dashboard
           redirectTo: kIsWeb
               ? '${Uri.base.origin}/market/auth/callback'
               : 'elltallmarket://auth/callback',
@@ -586,49 +590,38 @@ class SupabaseProvider with ChangeNotifier {
               : LaunchMode.externalApplication,
           queryParams: {'access_type': 'offline', 'prompt': 'consent'},
         );
-        
-        // Clear loading since the browser popup/redirect will take over
-        _isLoading = false;
-        notifyListeners();
+        if (!launched) _error = 'تعذر فتح صفحة تسجيل الدخول عبر Google.';
         return launched;
-      } else {
-        AppLogger.info('🔄 Starting Native Google Sign In for userType: $userType');
-
-        // 1. استدعاء خدمة تسجيل الدخول الأصلية من جوجل (الموبايل)
-        final authResponse = await GoogleSignInService.instance.signInWithGoogle();
-
-          if (authResponse == null || authResponse.user == null) {
-            // تحديد ما إذا كان الإلغاء أم فشل الاتصال
-            if (authResponse == null) {
-              _error = 'تم إلغاء تسجيل الدخول عبر جوجل';
-            } else {
-              _error = 'فشل الاتصال بجوجل، يرجى المحاولة لاحقاً';
-            }
-            AppLogger.warning('Native Google Sign In failed or was cancelled');
-            _isLoading = false;
-            notifyListeners();
-            return false;
-          }
-
-        AppLogger.info('✅ Native Google Sign In completed successfully: ${authResponse.user!.email}');
-        
-        // تحديث الحالة المحلية للمستخدم الحالي
-        _currentUser = authResponse.user;
-        
-        // تحميل الملف الشخصي محلياً
-        await _loadProfile();
-
-        _isLoading = false;
-        _error = null;
-        notifyListeners();
-        return true;
       }
-    } catch (e, st) {
-      _error = 'حدث خطأ في تسجيل الدخول بواسطة Google: $e';
-      AppLogger.error('Google Sign In error', e, st);
+
+      final response = await GoogleSignInService.instance.signInWithGoogle();
+      if (response == null) {
+        _error = 'لم يكتمل تسجيل الدخول عبر Google.';
+        return false;
+      }
+
+      _currentUser = response.user;
+      await _loadProfile();
+      return true;
+    } on GoogleSignInException catch (error) {
+      _error = switch (error.code) {
+        GoogleSignInExceptionCode.clientConfigurationError ||
+        GoogleSignInExceptionCode.providerConfigurationError =>
+          'تعذر تسجيل الدخول عبر Google بسبب إعدادات التطبيق.',
+        _ => 'تعذر تسجيل الدخول عبر Google. حاول مرة أخرى.',
+      };
+      return false;
+    } on AuthException catch (error) {
+      AppLogger.warning('Google sign-in authentication failed (${error.code ?? error.statusCode ?? 'unknown'}).');
+      _error = 'تعذر إكمال تسجيل الدخول بحساب Google.';
+      return false;
+    } catch (error, stackTrace) {
+      AppLogger.error('Google sign-in failed', error, stackTrace);
+      _error = 'تعذر تسجيل الدخول عبر Google. حاول مرة أخرى.';
+      return false;
+    } finally {
       _isLoading = false;
       notifyListeners();
-      return false;
     }
   }
 

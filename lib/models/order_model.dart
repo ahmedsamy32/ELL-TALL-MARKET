@@ -410,6 +410,7 @@ class OrderItemModel with BaseModelMixin {
   final double productPrice; // DECIMAL(10,2) NOT NULL
   final int quantity; // INT NOT NULL CHECK (quantity > 0)
   final double totalPrice; // DECIMAL(10,2) NOT NULL
+  final double? supplyUnitCost; // Private warehouse order-line snapshot
   final String? specialInstructions; // TEXT
   final Map<String, dynamic>? selectedOptions; // JSONB
   final String? productImage; // From joined products table
@@ -428,6 +429,7 @@ class OrderItemModel with BaseModelMixin {
     required this.productPrice,
     required this.quantity,
     required this.totalPrice,
+    this.supplyUnitCost,
     this.specialInstructions,
     this.selectedOptions,
     this.productImage,
@@ -445,6 +447,7 @@ class OrderItemModel with BaseModelMixin {
       productPrice: (map['product_price'] as num).toDouble(),
       quantity: map['quantity'] as int,
       totalPrice: (map['total_price'] as num).toDouble(),
+      supplyUnitCost: ((map['merchant_order_item_supply_costs'] as Map?)?['unit_cost'] as num?)?.toDouble(),
       specialInstructions: map['special_instructions'] as String?,
       selectedOptions: map['selected_options'] != null
           ? Map<String, dynamic>.from(map['selected_options'])
@@ -512,6 +515,7 @@ class OrderItemModel with BaseModelMixin {
       productPrice: productPrice ?? this.productPrice,
       quantity: quantity ?? this.quantity,
       totalPrice: totalPrice ?? this.totalPrice,
+      supplyUnitCost: supplyUnitCost,
       specialInstructions: specialInstructions ?? this.specialInstructions,
       selectedOptions: selectedOptions ?? this.selectedOptions,
       createdAt: createdAt ?? this.createdAt,
