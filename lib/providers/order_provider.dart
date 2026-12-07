@@ -8,7 +8,6 @@ import 'package:ell_tall_market/models/captain_model.dart';
 import 'package:ell_tall_market/services/order_service.dart';
 import 'package:ell_tall_market/services/captain_service.dart';
 import 'package:ell_tall_market/services/supabase_service.dart';
-import 'package:ell_tall_market/services/notification_service.dart';
 import '../core/logger.dart';
 
 class OrderProvider with ChangeNotifier {
@@ -444,48 +443,6 @@ class OrderProvider with ChangeNotifier {
       _categorizeOrders();
       AppLogger.info('تم إنشاء الطلب بنجاح: ${newOrder.id}');
 
-      // ❌ لم نعد نعين كابتن هنا - الكابتن يُعين بعد قبول التاجر
-      // سيتم تعيين الكابتن تلقائياً عند تأكيد التاجر للطلب (confirmed)
-
-      // جلب اسم المتجر (إذا توفر)
-      String storeName = 'متجر';
-      bool notifyDeliveryOnCreation = false;
-      try {
-        final storeData = await _supabase
-            .from('stores')
-            .select('name, fulfillment_type')
-            .eq('id', order.storeId)
-            .maybeSingle();
-        if (storeData != null) {
-          storeName = storeData['name'] ?? 'متجر';
-          notifyDeliveryOnCreation = storeData['fulfillment_type'] == 'fbs';
-        }
-      } catch (_) {}
-
-      // إرسال إشعار للتاجر بالطلب الجديد
-      NotificationServiceEnhanced.instance.notifyMerchantOfNewOrder(
-        storeId: order.storeId,
-        orderId: newOrder.id,
-        totalAmount: order.totalAmount,
-        clientName: order.clientName,
-      );
-
-      // إرسال إشعار للأدمن
-      NotificationServiceEnhanced.instance.notifyAdminOfNewOrder(
-        orderId: newOrder.id,
-        storeName: storeName,
-        totalAmount: order.totalAmount,
-      );
-
-      if (notifyDeliveryOnCreation) {
-        NotificationServiceEnhanced.instance.notifyCaptainsOfAvailableOrder(
-          orderId: newOrder.id,
-          storeName: storeName,
-          totalAmount: order.totalAmount,
-          deliveryFee: order.deliveryFee,
-        );
-      }
-
       return newOrder.id;
     } catch (e) {
       AppLogger.error('خطأ في إنشاء الطلب', e);
@@ -560,14 +517,6 @@ class OrderProvider with ChangeNotifier {
           _categorizeOrders();
         }
 
-        // إرسال إشعار للعميل بتغيير الحالة
-        NotificationServiceEnhanced.instance.notifyClientOfOrderStatusChange(
-          clientId: updatedOrder.clientId,
-          orderId: orderId,
-          newStatus: statusString,
-          storeName: updatedOrder.storeName,
-        );
-
         // إذا اكتمل الطلب، نعيد الكابتن لحالة "متصل" ليدخل في طابور الانتظار من جديد
         if (statusString == OrderStatus.delivered.value &&
             updatedOrder.captainId != null) {
@@ -611,34 +560,7 @@ class OrderProvider with ChangeNotifier {
           _cancelCaptainTimeout(orderId);
         }
 
-        // إرسال إشعار لمكتب التوصيل في حال إلغاء الطلب
-        if (statusString == OrderStatus.cancelled.value) {
-          NotificationServiceEnhanced.instance.notifyDeliveryOfficeOfOrderCancellation(
-            orderId: orderId,
-            storeName: updatedOrder.storeName ?? 'المتجر',
-            orderNumber: updatedOrder.orderNumber,
-          );
-        }
-
-        // 🚚 عندما يصبح الطلب جاهزاً، ينتقل إلى طابور شركة التوصيل
-        // تعيين الكابتن يتم يدوياً من لوحة شركة التوصيل أو تلقائياً من هناك فقط.
-        if (statusString == OrderStatus.ready.value &&
-            updatedOrder.captainId == null) {
-          AppLogger.info(
-            '🚚 الطلب جاهز للتسليم وينتظر تعيين كابتن من شركة التوصيل',
-          );
-
-          // إشعار مكتب شركة التوصيل فقط (office-first flow)
-          await NotificationServiceEnhanced.instance
-              .notifyCaptainsOfAvailableOrder(
-                orderId: updatedOrder.id,
-                storeName: updatedOrder.storeName ?? 'المتجر',
-                totalAmount: updatedOrder.totalAmount,
-                deliveryFee: updatedOrder.deliveryFee,
-              );
-        }
-
-        // إذا أصبح الطلب جاهزاً وكان الكابتن معيناً مسبقاً (أثناء الانتظار)، نبدأ المؤقت ونرسل الإشعار للكابتن
+        // يبدأ مؤقت الاستلام عند جاهزية طلب له كابتن معيّن.
         if (statusString == OrderStatus.ready.value &&
             updatedOrder.captainId != null) {
           _startCaptainTimeout(
@@ -646,24 +568,6 @@ class OrderProvider with ChangeNotifier {
             updatedOrder.captainId!,
             updatedOrder.storeId,
             updatedOrder.storeName ?? 'المتجر',
-          );
-          NotificationServiceEnhanced.instance.notifyCaptainOfOrderAssignment(
-            captainId: updatedOrder.captainId!,
-            orderId: orderId,
-            storeName: updatedOrder.storeName ?? 'المتجر',
-            totalAmount: updatedOrder.totalAmount,
-            deliveryFee: updatedOrder.deliveryFee,
-          );
-        }
-
-        // إذا تم تعيين كابتن يدوياً، نرسل له إشعار
-        if (updatedOrder.captainId != null && captainId != null && statusString != OrderStatus.ready.value) {
-          NotificationServiceEnhanced.instance.notifyCaptainOfOrderAssignment(
-            captainId: updatedOrder.captainId!,
-            orderId: orderId,
-            storeName: updatedOrder.storeName ?? 'المتجر',
-            totalAmount: updatedOrder.totalAmount,
-            deliveryFee: updatedOrder.deliveryFee,
           );
         }
 
@@ -852,22 +756,6 @@ class OrderProvider with ChangeNotifier {
           '✅ تم قبول الطلب $orderId بنجاح من قبل الكابتن $captainId',
         );
 
-        // إرسال إشعار للعميل
-        NotificationServiceEnhanced.instance.notifyClientOfOrderStatusChange(
-          clientId: updatedOrder.clientId,
-          orderId: orderId,
-          newStatus: 'confirmed',
-          storeName: updatedOrder.storeName,
-        );
-
-        // إرسال إشعار للتاجر
-        NotificationServiceEnhanced.instance.notifyMerchantOfOrderStatusChange(
-          storeId: updatedOrder.storeId,
-          orderId: orderId,
-          newStatus: 'confirmed',
-          clientName: updatedOrder.clientName,
-        );
-
         return true;
       }
       return false;
@@ -937,29 +825,6 @@ class OrderProvider with ChangeNotifier {
             _selectedOrder = updatedOrder;
           }
 
-          // إرسال إشعار للعميل
-          NotificationServiceEnhanced.instance.notifyClientOfOrderStatusChange(
-            clientId: updatedOrder.clientId,
-            orderId: o.id,
-            newStatus: 'cancelled',
-            storeName: updatedOrder.storeName,
-          );
-
-          // إرسال إشعار للتاجر
-          NotificationServiceEnhanced.instance.notifyMerchantOfOrderStatusChange(
-            storeId: updatedOrder.storeId,
-            orderId: o.id,
-            newStatus: 'cancelled',
-            clientName: updatedOrder.clientName,
-          );
-
-          // إرسال إشعار لمكتب التوصيل بالالغاء
-          NotificationServiceEnhanced.instance.notifyDeliveryOfficeOfOrderCancellation(
-            orderId: o.id,
-            storeName: updatedOrder.storeName ?? 'المتجر',
-            orderNumber: updatedOrder.orderNumber,
-          );
-
           // تحرير الكابتن إن وجد
           if (updatedOrder.captainId != null) {
             final otherActiveOrders = await _supabase
@@ -1002,29 +867,6 @@ class OrderProvider with ChangeNotifier {
                 updatedAt: DateTime.now(),
               );
             }
-
-            // إرسال إشعار للعميل
-            NotificationServiceEnhanced.instance.notifyClientOfOrderStatusChange(
-              clientId: o.clientId,
-              orderId: o.id,
-              newStatus: 'cancelled',
-              storeName: o.storeName,
-            );
-
-            // إرسال إشعار للتاجر
-            NotificationServiceEnhanced.instance.notifyMerchantOfOrderStatusChange(
-              storeId: o.storeId,
-              orderId: o.id,
-              newStatus: 'cancelled',
-              clientName: o.clientName,
-            );
-
-            // إرسال إشعار لمكتب التوصيل بالالغاء
-            NotificationServiceEnhanced.instance.notifyDeliveryOfficeOfOrderCancellation(
-              orderId: o.id,
-              storeName: o.storeName ?? 'المتجر',
-              orderNumber: o.orderNumber,
-            );
 
             // تحرير الكابتن إن وجد
             if (o.captainId != null) {
@@ -1216,13 +1058,6 @@ class OrderProvider with ChangeNotifier {
           }
           _syncCaptainOrderCache(updatedOrder);
 
-          NotificationServiceEnhanced.instance.notifyClientOfOrderStatusChange(
-            clientId: updatedOrder.clientId,
-            orderId: order.id,
-            newStatus: 'captain_assigned',
-            storeName: updatedOrder.storeName,
-          );
-
           if (order.status == OrderStatus.ready) {
             _startCaptainTimeout(
               order.id,
@@ -1252,21 +1087,6 @@ class OrderProvider with ChangeNotifier {
         }
 
         _categorizeOrders();
-
-        // إرسال إشعار واحد مجمع للكابتن إذا كان الطلب جاهزاً أو في الانتظار
-        final shouldNotify = ordersToAssign.any((o) => o.status == OrderStatus.ready || o.status == OrderStatus.pending);
-        if (shouldNotify) {
-          final storeNamesList = ordersToAssign.map((o) => o.storeName ?? 'المتجر').toSet().join(' & ');
-          final totalAmountSum = ordersToAssign.fold(0.0, (sum, o) => sum + o.totalAmount);
-          final totalDeliveryFeeSum = ordersToAssign.fold(0.0, (sum, o) => sum + o.deliveryFee);
-          NotificationServiceEnhanced.instance.notifyCaptainOfOrderAssignment(
-            captainId: captainId,
-            orderId: orderId,
-            storeName: storeNamesList,
-            totalAmount: totalAmountSum,
-            deliveryFee: totalDeliveryFeeSum,
-          );
-        }
 
         _setError(null);
         return true;

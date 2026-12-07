@@ -70,6 +70,7 @@ class AddressFormSection extends StatefulWidget {
   final List<String>? governorateOptions;
   final List<String>? cityOptions;
   final List<String>? areaOptions;
+  final bool allowUnlistedZoneValues;
 
   final String? summaryCity;
   final String? summaryGovernorate;
@@ -103,6 +104,7 @@ class AddressFormSection extends StatefulWidget {
     this.governorateOptions,
     this.cityOptions,
     this.areaOptions,
+    this.allowUnlistedZoneValues = true,
     this.summaryCity,
     this.summaryGovernorate,
   });
@@ -148,7 +150,9 @@ class _AddressFormSectionState extends State<AddressFormSection> {
     List<String> withCurrent(List<String>? options, String currentValue) {
       final current = currentValue.trim();
       final values = <String>[...(options ?? const <String>[])];
-      if (current.isNotEmpty && !values.contains(current)) {
+      if (widget.allowUnlistedZoneValues &&
+          current.isNotEmpty &&
+          !values.contains(current)) {
         values.insert(0, current);
       }
       return values;
@@ -160,6 +164,13 @@ class _AddressFormSectionState extends State<AddressFormSection> {
     );
     final cities = withCurrent(widget.cityOptions, widget.cityController.text);
     final areas = withCurrent(widget.areaOptions, widget.areaController.text);
+    String? selectedValue(
+      List<String> options,
+      TextEditingController controller,
+    ) {
+      final current = controller.text.trim();
+      return options.contains(current) ? current : null;
+    }
 
     // إذا تم تمرير options فهذا يعني أن الحقل يجب أن يكون اختياراً فقط
     // (حتى لو كانت القائمة فارغة مؤقتاً أثناء اختيار الحقل السابق)
@@ -167,10 +178,14 @@ class _AddressFormSectionState extends State<AddressFormSection> {
     final useCityDropdown = widget.cityOptions != null;
     final useAreaDropdown = widget.areaOptions != null;
     final effectiveShowMapPicker = _isMapPickingEnabled && widget.showMapPicker;
-    final hasGovernorateSelection = widget.governorateController.text
-        .trim()
-        .isNotEmpty;
-    final hasCitySelection = widget.cityController.text.trim().isNotEmpty;
+    final selectedGovernorate = selectedValue(
+      governorates,
+      widget.governorateController,
+    );
+    final selectedCity = selectedValue(cities, widget.cityController);
+    final selectedArea = selectedValue(areas, widget.areaController);
+    final hasGovernorateSelection = selectedGovernorate != null;
+    final hasCitySelection = selectedCity != null;
 
     final fields = Column(
       children: [
@@ -205,10 +220,7 @@ class _AddressFormSectionState extends State<AddressFormSection> {
                   ),
                   isExpanded: true,
                   isDense: true,
-                  initialValue:
-                      widget.governorateController.text.trim().isEmpty
-                          ? null
-                          : widget.governorateController.text.trim(),
+                  initialValue: selectedGovernorate,
                   decoration: const InputDecoration(
                     labelText: 'المحافظة',
                     prefixIcon: Icon(Icons.map_outlined),
@@ -269,9 +281,7 @@ class _AddressFormSectionState extends State<AddressFormSection> {
                   ),
                   isExpanded: true,
                   isDense: true,
-                  initialValue: widget.cityController.text.trim().isEmpty
-                      ? null
-                      : widget.cityController.text.trim(),
+                  initialValue: selectedCity,
                   decoration: const InputDecoration(
                     labelText: 'المدينة/المركز',
                     prefixIcon: Icon(Icons.location_city),
@@ -335,10 +345,7 @@ class _AddressFormSectionState extends State<AddressFormSection> {
                         ),
                         isExpanded: true,
                         isDense: true,
-                        initialValue:
-                            widget.governorateController.text.trim().isEmpty
-                                ? null
-                                : widget.governorateController.text.trim(),
+                        initialValue: selectedGovernorate,
                         decoration: const InputDecoration(
                           labelText: 'المحافظة',
                           prefixIcon: Icon(Icons.map_outlined),
@@ -401,9 +408,7 @@ class _AddressFormSectionState extends State<AddressFormSection> {
                         ),
                         isExpanded: true,
                         isDense: true,
-                        initialValue: widget.cityController.text.trim().isEmpty
-                            ? null
-                            : widget.cityController.text.trim(),
+                        initialValue: selectedCity,
                         decoration: const InputDecoration(
                           labelText: 'المدينة/المركز',
                           prefixIcon: Icon(Icons.location_city),
@@ -488,26 +493,31 @@ class _AddressFormSectionState extends State<AddressFormSection> {
                 ),
                 isExpanded: true,
                 isDense: true,
-                initialValue: widget.areaController.text.trim().isEmpty
-                    ? null
-                    : widget.areaController.text.trim(),
+                initialValue: selectedArea,
                 decoration: const InputDecoration(
                   labelText: 'المنطقة/الحي',
                   prefixIcon: Icon(Icons.cottage_outlined),
                   border: OutlineInputBorder(),
                 ),
-                items: areas
-                    .map(
-                      (value) => DropdownMenuItem<String>(
-                        value: value,
-                        child: Text(
-                          value,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                        ),
+                items: [
+                  if (!widget.allowUnlistedZoneValues &&
+                      !isResidential &&
+                      (areas.isNotEmpty ||
+                          widget.areaController.text.trim().isNotEmpty))
+                    const DropdownMenuItem<String>(
+                      value: '',
+                      child: Text('بدون منطقة محددة'),
+                    ),
+                  for (final value in areas)
+                    DropdownMenuItem<String>(
+                      value: value,
+                      child: Text(
+                        value,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
                       ),
-                    )
-                    .toList(),
+                    ),
+                ],
                 onChanged: (value) {
                   final selected = (value ?? '').trim();
                   widget.areaController.text = selected;
@@ -816,6 +826,7 @@ class AddressLocationFormSection extends StatelessWidget {
   final List<String>? governorateOptions;
   final List<String>? cityOptions;
   final List<String>? areaOptions;
+  final bool allowUnlistedZoneValues;
 
   final String? summaryCity;
   final String? summaryGovernorate;
@@ -872,6 +883,7 @@ class AddressLocationFormSection extends StatelessWidget {
     this.governorateOptions,
     this.cityOptions,
     this.areaOptions,
+    this.allowUnlistedZoneValues = true,
     this.summaryCity,
     this.summaryGovernorate,
     this.autofillAllFieldsFromMap = false,
@@ -973,6 +985,7 @@ class AddressLocationFormSection extends StatelessWidget {
       governorateOptions: governorateOptions,
       cityOptions: cityOptions,
       areaOptions: areaOptions,
+      allowUnlistedZoneValues: allowUnlistedZoneValues,
       summaryCity: summaryCity,
       summaryGovernorate: summaryGovernorate,
     );

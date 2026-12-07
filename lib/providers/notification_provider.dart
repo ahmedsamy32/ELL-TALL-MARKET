@@ -1,440 +1,370 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
-import '../core/logger.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
-import 'package:ell_tall_market/models/notification_model.dart';
+
+import '../core/logger.dart';
+import '../models/notification_delivery.dart';
+import '../models/notification_model.dart';
 import '../services/notification_service.dart';
+
+typedef _NotificationScope = ({String userId, String role, String? storeId});
 
 class NotificationProvider with ChangeNotifier {
   final _supabase = Supabase.instance.client;
+  late final StreamSubscription<AuthState> _authSubscription;
   RealtimeChannel? _notificationsChannel;
+  _NotificationScope? _scope;
 
   List<NotificationModel> _notifications = [];
   bool _isLoading = false;
   String? _error;
-  int _unreadCount = 0;
-  String? _activeRole; // الدور المحمّل حالياً (client, merchant, admin)
-
-  List<NotificationModel> get notifications => _notifications;
-  bool get isLoading => _isLoading;
-  String? get error => _error;
-  int get unreadCount => _unreadCount;
-
-  /// الحصول على الإشعارات المفلترة حسب الدور
-  List<NotificationModel> getNotificationsForRole(String? role) {
-    if (role == null) return _notifications;
-    return _notifications.where((n) {
-      if (n.targetRole == role) return true;
-      final audience = n.data?['audience'] as String?;
-      if (audience == role) return true;
-      if (role == 'delivery_company_admin' && audience == 'delivery_office') {
-        return true;
-      }
-      return false;
-    }).toList();
-  }
-
-  /// الحصول على عدد الإشعارات غير المقروءة حسب الدور
-  int getUnreadCountForRole(String? role) {
-    if (role == null) return _unreadCount;
-    return _notifications.where((n) {
-      if (n.isRead) return false;
-      if (n.targetRole == role) return true;
-      final audience = n.data?['audience'] as String?;
-      if (audience == role) return true;
-      if (role == 'delivery_company_admin' && audience == 'delivery_office') {
-        return true;
-      }
-      return false;
-    }).length;
-  }
-
-  void _setLoading(bool value) {
-    _isLoading = value;
-    notifyListeners();
-  }
-
-  void _setError(String? value) {
-    _error = value;
-    notifyListeners();
-  }
+  bool _disposed = false;
+  int _request = 0;
+  int _subscription = 0;
+  final Map<String, NotificationModel?> _liveChanges = {};
 
   NotificationProvider() {
-    _initRealtimeSubscription();
+    _authSubscription = _supabase.auth.onAuthStateChange.listen((state) {
+      final scope = _scope;
+      if (scope != null && state.session?.user.id != scope.userId) {
+        clearData();
+      }
+    });
   }
 
-  void _initRealtimeSubscription({String? userId, String? storeId}) {
-    // Unsubscribe from any previous subscription
-    _notificationsChannel?.unsubscribe();
-    _notificationsChannel = null;
+  List<NotificationModel> get notifications =>
+      List.unmodifiable(_notifications);
+  bool get isLoading => _isLoading;
+  String? get error => _error;
+  int get unreadCount => _notifications.where((item) => !item.isRead).length;
 
-    final targetUserId = userId ?? _supabase.auth.currentUser?.id;
+  List<NotificationModel> getNotificationsForRole(String? role) => role == null
+      ? notifications
+      : _notifications.where((item) => _matchesRole(item, role)).toList();
 
-    if (targetUserId != null) {
-      _notificationsChannel = _supabase
-          .channel('notifications_user_$targetUserId')
-          .onPostgresChanges(
-            event: PostgresChangeEvent.all,
-            schema: 'public',
-            table: 'notifications',
-            filter: PostgresChangeFilter(
-              type: PostgresChangeFilterType.eq,
-              column: 'user_id',
-              value: targetUserId,
-            ),
-            callback: (payload) {
-              switch (payload.eventType) {
-                case PostgresChangeEvent.insert:
-                  _handleNewNotification(payload.newRecord);
-                  break;
-                case PostgresChangeEvent.update:
-                  _handleNotificationUpdate(payload.newRecord);
-                  break;
-                case PostgresChangeEvent.delete:
-                  _handleNotificationDelete(payload.oldRecord['id']);
-                  break;
-                default:
-                  break;
-              }
-            },
-          )
-        ..subscribe();
-      AppLogger.info('✅ Subscribed to real-time user notifications for $targetUserId');
-    } else if (storeId != null) {
-      _notificationsChannel = _supabase
-          .channel('notifications_store_$storeId')
-          .onPostgresChanges(
-            event: PostgresChangeEvent.all,
-            schema: 'public',
-            table: 'notifications',
-            filter: PostgresChangeFilter(
-              type: PostgresChangeFilterType.eq,
-              column: 'store_id',
-              value: storeId,
-            ),
-            callback: (payload) {
-              switch (payload.eventType) {
-                case PostgresChangeEvent.insert:
-                  _handleNewNotification(payload.newRecord);
-                  break;
-                case PostgresChangeEvent.update:
-                  _handleNotificationUpdate(payload.newRecord);
-                  break;
-                case PostgresChangeEvent.delete:
-                  _handleNotificationDelete(payload.oldRecord['id']);
-                  break;
-                default:
-                  break;
-              }
-            },
-          )
-        ..subscribe();
-      AppLogger.info('✅ Subscribed to real-time store notifications for $storeId');
+  int getUnreadCountForRole(String? role) =>
+      getNotificationsForRole(role).where((item) => !item.isRead).length;
+
+  bool _matchesRole(NotificationModel item, String role) {
+    return NotificationDelivery.normalizedRole(item.targetRole) == role ||
+        NotificationDelivery.normalizedRole(item.data?['audience']) == role;
+  }
+
+  bool _matchesScope(NotificationModel item, _NotificationScope scope) {
+    if (_supabase.auth.currentUser?.id != scope.userId ||
+        !_matchesRole(item, scope.role)) {
+      return false;
     }
+    if (item.userId == scope.userId) {
+      return scope.storeId == null ||
+          item.storeId == null ||
+          item.storeId == scope.storeId;
+    }
+    return item.userId == null &&
+        scope.storeId != null &&
+        item.storeId == scope.storeId;
+  }
+
+  Future<void> loadUserNotifications(
+    String userId, {
+    String targetRole = 'client',
+  }) {
+    final oldScope = _scope;
+    return _load((
+      userId: userId,
+      role: targetRole,
+      storeId: targetRole == 'merchant' && oldScope?.userId == userId
+          ? oldScope?.storeId
+          : null,
+    ));
+  }
+
+  Future<void> loadStoreNotifications(String storeId) async {
+    final userId = _supabase.auth.currentUser?.id;
+    if (userId == null) return;
+    await _load((userId: userId, role: 'merchant', storeId: storeId));
+  }
+
+  Future<void> _load(_NotificationScope scope) async {
+    if (_disposed || _supabase.auth.currentUser?.id != scope.userId) return;
+    final request = ++_request;
+    _isLoading = true;
+    _error = null;
+    _liveChanges.clear();
+
+    if (_scope != scope || _notificationsChannel == null) {
+      _notifications = [];
+      _scope = scope;
+      _subscribe(scope);
+    }
+    notifyListeners();
+
+    try {
+      final query = _supabase.from('notifications').select();
+      final storeId = scope.storeId;
+      final receiverId = scope.userId;
+      final scopedQuery = storeId == null
+          ? query.eq('user_id', receiverId)
+          : query.or(
+              'user_id.eq.$receiverId,and(store_id.eq.$storeId,user_id.is.null)',
+            );
+      final rows = await scopedQuery.order('created_at', ascending: false);
+      if (request != _request || _disposed) return;
+
+      final items = <String, NotificationModel>{};
+      for (final row in rows) {
+        final item = NotificationModel.fromMap(row);
+        if (_matchesScope(item, scope)) items[item.id] = item;
+      }
+      for (final entry in _liveChanges.entries) {
+        final item = entry.value;
+        if (item == null) {
+          items.remove(entry.key);
+        } else {
+          items[entry.key] = item;
+        }
+      }
+      _notifications = items.values.toList()
+        ..sort((a, b) => b.createdAt.compareTo(a.createdAt));
+    } catch (error, stackTrace) {
+      if (request != _request || _disposed) return;
+      AppLogger.error('تعذر تحميل الإشعارات', error, stackTrace);
+      _error = 'تعذر تحميل الإشعارات. حاول مرة أخرى.';
+    } finally {
+      if (request == _request && !_disposed) {
+        _liveChanges.clear();
+        _isLoading = false;
+        notifyListeners();
+      }
+    }
+  }
+
+  void _subscribe(_NotificationScope scope) {
+    _removeChannel();
+    final generation = _subscription;
+    void receive(PostgresChangePayload payload) {
+      if (_disposed || generation != _subscription || _scope != scope) return;
+      _applyChange(payload, scope);
+    }
+
+    final channel = _supabase.channel(
+      [
+        'notifications',
+        scope.userId,
+        scope.role,
+        scope.storeId ?? '',
+        generation,
+      ].join(':'),
+    );
+    channel.onPostgresChanges(
+      event: PostgresChangeEvent.all,
+      schema: 'public',
+      table: 'notifications',
+      filter: PostgresChangeFilter(
+        type: PostgresChangeFilterType.eq,
+        column: 'user_id',
+        value: scope.userId,
+      ),
+      callback: receive,
+    );
+    final storeId = scope.storeId;
+    if (storeId != null) {
+      channel.onPostgresChanges(
+        event: PostgresChangeEvent.all,
+        schema: 'public',
+        table: 'notifications',
+        filter: PostgresChangeFilter(
+          type: PostgresChangeFilterType.eq,
+          column: 'store_id',
+          value: storeId,
+        ),
+        callback: receive,
+      );
+    }
+    _notificationsChannel = channel;
+    channel.subscribe((status, error) {
+      if (status == RealtimeSubscribeStatus.subscribed &&
+          generation == _subscription &&
+          !_isLoading &&
+          !_disposed) {
+        unawaited(_load(scope));
+      }
+    });
+  }
+
+  void _removeChannel() {
+    _subscription++;
+    final channel = _notificationsChannel;
+    _notificationsChannel = null;
+    if (channel != null) unawaited(_supabase.removeChannel(channel));
+  }
+
+  void _applyChange(PostgresChangePayload payload, _NotificationScope scope) {
+    if (payload.eventType == PostgresChangeEvent.delete) {
+      final id = payload.oldRecord['id'];
+      if (id is String) _removeItems({id});
+      return;
+    }
+    if (payload.newRecord.isEmpty) return;
+    try {
+      final item = NotificationModel.fromMap(payload.newRecord);
+      if (!_matchesScope(item, scope)) return;
+      final index = _notifications.indexWhere((row) => row.id == item.id);
+      if (payload.eventType == PostgresChangeEvent.insert) {
+        if (index != -1) return;
+        _notifications.insert(0, item);
+        if (!item.isRead) {
+          unawaited(
+            NotificationServiceEnhanced.instance.handleRealtimeNotification(
+              item,
+            ),
+          );
+        }
+      } else if (index != -1) {
+        _notifications[index] = item;
+      } else if (!_isLoading) {
+        return;
+      }
+      if (_isLoading) _liveChanges[item.id] = item;
+      notifyListeners();
+    } catch (error, stackTrace) {
+      AppLogger.error('تعذر تحديث الإشعار اللحظي', error, stackTrace);
+    }
+  }
+
+  void _removeItems(Set<String> ids) {
+    if (_isLoading) {
+      for (final id in ids) {
+        _liveChanges[id] = null;
+      }
+    }
+    final previousLength = _notifications.length;
+    _notifications.removeWhere((item) => ids.contains(item.id));
+    if (_notifications.length != previousLength) notifyListeners();
+  }
+
+  Future<void> markAsRead(String notificationId) => _markRead({notificationId});
+
+  Future<void> markAllAsRead(String userId) async {
+    if (_scope?.userId != userId) return;
+    await _markRead(
+      _notifications
+          .where((item) => !item.isRead)
+          .map((item) => item.id)
+          .toSet(),
+    );
+  }
+
+  Future<void> markAllAsReadForStore(String storeId) async {
+    if (_scope?.storeId != storeId) return;
+    await markAllAsRead(_scope!.userId);
+  }
+
+  Future<void> _markRead(Set<String> ids) async {
+    final scope = _scope;
+    if (scope == null) return;
+    final affected = _activeIds(ids, scope);
+    if (affected.isEmpty) return;
+    try {
+      for (final batch in _batches(affected)) {
+        await _supabase
+            .from('notifications')
+            .update({'is_read': true})
+            .inFilter('id', batch);
+        if (_scope != scope || _disposed) return;
+        for (var index = 0; index < _notifications.length; index++) {
+          final item = _notifications[index];
+          if (!batch.contains(item.id)) continue;
+          final updated = item.copyWith(isRead: true);
+          _notifications[index] = updated;
+          if (_isLoading) _liveChanges[item.id] = updated;
+        }
+        notifyListeners();
+      }
+    } catch (error, stackTrace) {
+      _reportMutationError(scope, error, stackTrace);
+    }
+  }
+
+  Future<void> deleteNotification(String notificationId) =>
+      deleteNotifications([notificationId]);
+
+  Future<void> deleteAllNotifications() async {
+    final userId = _supabase.auth.currentUser?.id;
+    if (userId != null) await deleteUserNotifications(userId);
+  }
+
+  Future<void> deleteUserNotifications(String userId) async {
+    if (_scope?.userId == userId) {
+      await deleteNotifications(_notifications.map((item) => item.id).toList());
+    }
+  }
+
+  Future<void> deleteStoreNotifications(String storeId) async {
+    if (_scope?.storeId == storeId) {
+      await deleteNotifications(_notifications.map((item) => item.id).toList());
+    }
+  }
+
+  Future<void> deleteNotifications(List<String> notificationIds) async {
+    final scope = _scope;
+    if (scope == null) return;
+    final affected = _activeIds(notificationIds.toSet(), scope);
+    if (affected.isEmpty) return;
+    try {
+      for (final batch in _batches(affected)) {
+        await _supabase.from('notifications').delete().inFilter('id', batch);
+        if (_scope != scope || _disposed) return;
+        _removeItems(batch.toSet());
+      }
+    } catch (error, stackTrace) {
+      _reportMutationError(scope, error, stackTrace);
+    }
+  }
+
+  List<String> _activeIds(Set<String> ids, _NotificationScope scope) {
+    return [
+      for (final item in _notifications)
+        if (ids.contains(item.id) && _matchesScope(item, scope)) item.id,
+    ];
+  }
+
+  Iterable<List<String>> _batches(List<String> ids) sync* {
+    const size = 50;
+    for (var start = 0; start < ids.length; start += size) {
+      final end = start + size;
+      yield ids.sublist(start, end < ids.length ? end : ids.length);
+    }
+  }
+
+  void _reportMutationError(
+    _NotificationScope scope,
+    Object error,
+    StackTrace stackTrace,
+  ) {
+    if (_scope != scope || _disposed) return;
+    AppLogger.error('تعذر تحديث حالة الإشعارات', error, stackTrace);
+    _error = 'تعذر تحديث الإشعارات. حاول مرة أخرى.';
+    notifyListeners();
+  }
+
+  void clearData() {
+    _request++;
+    _scope = null;
+    _notifications = [];
+    _liveChanges.clear();
+    _isLoading = false;
+    _error = null;
+    _removeChannel();
+    if (!_disposed) notifyListeners();
   }
 
   @override
   void dispose() {
-    _notificationsChannel?.unsubscribe();
+    _disposed = true;
+    unawaited(_authSubscription.cancel());
+    clearData();
     super.dispose();
-  }
-
-  // ===== جلب إشعارات المستخدم (العميل فقط) =====
-  Future<void> loadUserNotifications(
-    String userId, {
-    String targetRole = 'client',
-  }) async {
-    _activeRole = targetRole;
-    _setLoading(true);
-    _setError(null); // مسح الأخطاء السابقة
-    _initRealtimeSubscription(userId: userId);
-    try {
-      final response = await _supabase
-          .from('notifications')
-          .select()
-          .eq('user_id', userId)
-          .or(targetRole == 'delivery_company_admin'
-              ? 'target_role.eq.$targetRole,data->>audience.eq.$targetRole,data->>audience.eq.delivery_office'
-              : 'target_role.eq.$targetRole,data->>audience.eq.$targetRole')
-          .order('created_at', ascending: false);
-
-      _notifications = (response as List)
-          .map((data) => NotificationModel.fromMap(data))
-          .toList();
-
-      _updateUnreadCount();
-    } catch (e) {
-      AppLogger.error('❌ Error fetching notifications', e);
-
-      // معالجة أفضل لرسائل الخطأ
-      String errorMessage = 'حدث خطأ في تحميل الإشعارات';
-
-      if (e.toString().contains('Failed host lookup') ||
-          e.toString().contains('SocketException') ||
-          e.toString().contains('network')) {
-        errorMessage =
-            'لا يوجد اتصال بالإنترنت. تحقق من الاتصال وحاول مرة أخرى';
-      } else if (e.toString().contains('timeout')) {
-        errorMessage = 'انتهت مهلة الاتصال. تحقق من الإنترنت وحاول مرة أخرى';
-      } else if (e.toString().contains('JWTExpiredException') ||
-          e.toString().contains('Invalid')) {
-        errorMessage = 'انتهت جلسة تسجيل الدخول. يرجى تسجيل الدخول مرة أخرى';
-      }
-
-      _setError(errorMessage);
-    } finally {
-      _setLoading(false);
-    }
-  }
-
-  // ===== جلب إشعارات المتجر (للتجار) =====
-  Future<void> loadStoreNotifications(String storeId) async {
-    _activeRole = 'merchant';
-    _setLoading(true);
-    _setError(null);
-    _initRealtimeSubscription(storeId: storeId);
-    try {
-      AppLogger.info('🏪 جلب إشعارات المتجر: $storeId');
-      final response = await _supabase
-          .from('notifications')
-          .select()
-          .eq('store_id', storeId)
-          .order('created_at', ascending: false);
-
-      _notifications = (response as List)
-          .map((data) => NotificationModel.fromMap(data))
-          .toList();
-
-      AppLogger.info('✅ تم جلب ${_notifications.length} إشعار للمتجر');
-      _updateUnreadCount();
-    } catch (e) {
-      AppLogger.error('❌ Error fetching store notifications', e);
-      String errorMessage = 'حدث خطأ في تحميل الإشعارات';
-
-      if (e.toString().contains('Failed host lookup') ||
-          e.toString().contains('SocketException') ||
-          e.toString().contains('network')) {
-        errorMessage =
-            'لا يوجد اتصال بالإنترنت. تحقق من الاتصال وحاول مرة أخرى';
-      } else if (e.toString().contains('timeout')) {
-        errorMessage = 'انتهت مهلة الاتصال. تحقق من الإنترنت وحاول مرة أخرى';
-      }
-
-      _setError(errorMessage);
-    } finally {
-      _setLoading(false);
-    }
-  }
-
-  // ===== تحديث حالة قراءة الإشعار =====
-  Future<void> markAsRead(String notificationId) async {
-    try {
-      await _supabase
-          .from('notifications')
-          .update({'is_read': true})
-          .eq('id', notificationId);
-
-      final index = _notifications.indexWhere((n) => n.id == notificationId);
-      if (index != -1) {
-        _notifications[index] = _notifications[index].copyWith(isRead: true);
-        _updateUnreadCount();
-      }
-    } catch (e) {
-      AppLogger.error('❌ Error marking notification as read', e);
-      _setError(e.toString());
-    }
-  }
-
-  // ===== تحديث حالة قراءة كل الإشعارات =====
-  Future<void> markAllAsRead(String userId) async {
-    try {
-      await _supabase
-          .from('notifications')
-          .update({'is_read': true})
-          .eq('user_id', userId)
-          .eq('is_read', false);
-
-      _notifications = _notifications
-          .map((n) => n.copyWith(isRead: true))
-          .toList();
-      _updateUnreadCount();
-    } catch (e) {
-      AppLogger.error('❌ Error marking all notifications as read', e);
-      _setError(e.toString());
-    }
-  }
-
-  // ===== تحديث حالة قراءة كل إشعارات المتجر =====
-  Future<void> markAllAsReadForStore(String storeId) async {
-    try {
-      await _supabase
-          .from('notifications')
-          .update({'is_read': true})
-          .eq('store_id', storeId)
-          .eq('is_read', false);
-
-      _notifications = _notifications
-          .map((n) => n.copyWith(isRead: true))
-          .toList();
-      _updateUnreadCount();
-      notifyListeners();
-    } catch (e) {
-      AppLogger.error('❌ Error marking all store notifications as read', e);
-      _setError(e.toString());
-    }
-  }
-
-  // ===== حذف إشعار =====
-  Future<void> deleteNotification(String notificationId) async {
-    try {
-      await _supabase.from('notifications').delete().eq('id', notificationId);
-
-      _notifications.removeWhere((n) => n.id == notificationId);
-      _updateUnreadCount();
-    } catch (e) {
-      AppLogger.error('❌ Error deleting notification', e);
-      _setError(e.toString());
-    }
-  }
-
-  // ===== حذف مجموعة من الإشعارات دفعة واحدة =====
-  Future<void> deleteNotifications(List<String> notificationIds) async {
-    if (notificationIds.isEmpty) return;
-    try {
-      await _supabase.from('notifications').delete().inFilter('id', notificationIds);
-
-      _notifications.removeWhere((n) => notificationIds.contains(n.id));
-      _updateUnreadCount();
-    } catch (e) {
-      AppLogger.error('❌ Error deleting notifications list', e);
-      _setError(e.toString());
-    }
-  }
-
-  // ===== حذف كل الإشعارات =====
-  Future<void> deleteAllNotifications() async {
-    final userId = _supabase.auth.currentUser?.id;
-    if (userId == null) return;
-
-    try {
-      await _supabase.from('notifications').delete().eq('user_id', userId);
-
-      _notifications.clear();
-      _updateUnreadCount();
-    } catch (e) {
-      AppLogger.error('❌ Error deleting all notifications', e);
-      _setError(e.toString());
-    }
-  }
-
-  // ===== حذف إشعارات المستخدم فقط =====
-  Future<void> deleteUserNotifications(String userId) async {
-    try {
-      await _supabase.from('notifications').delete().eq('user_id', userId);
-
-      _notifications.clear();
-      _updateUnreadCount();
-      notifyListeners();
-    } catch (e) {
-      AppLogger.error('❌ Error deleting user notifications', e);
-      _setError(e.toString());
-    }
-  }
-
-  // ===== حذف إشعارات المتجر فقط =====
-  Future<void> deleteStoreNotifications(String storeId) async {
-    try {
-      await _supabase.from('notifications').delete().eq('store_id', storeId);
-
-      _notifications.clear();
-      _updateUnreadCount();
-      notifyListeners();
-    } catch (e) {
-      AppLogger.error('❌ Error deleting store notifications', e);
-      _setError(e.toString());
-    }
-  }
-
-  /// إلغاء الاشتراكات وتفريغ الإشعارات لمنع تسرب البيانات والتنبيهات الخاطئة عند الخروج
-  void clearData() {
-    _notificationsChannel?.unsubscribe();
-    _notificationsChannel = null;
-    _notifications.clear();
-    _unreadCount = 0;
-    _activeRole = null;
-    notifyListeners();
-    AppLogger.info('🧹 تم إلغاء اشتراكات الإشعارات وتفريغ البيانات لـ NotificationProvider');
-  }
-
-  // ===== معالجة الإشعارات في الوقت الحقيقي =====
-  void _handleNewNotification(Map<String, dynamic> data) {
-    final notification = NotificationModel.fromMap(data);
-
-    // 1. التحقق من وجود مستخدم حالي مسجل الدخول
-    final currentUserId = _supabase.auth.currentUser?.id;
-    if (currentUserId == null) {
-      AppLogger.info('🔕 تجاهل إشعار realtime: لا يوجد مستخدم مسجل الدخول حالياً');
-      return;
-    }
-
-    // 2. التحقق من مطابقة معرف المستخدم (User ID)
-    // إذا كان الإشعار مخصصاً لمستخدم محدد في العمود user_id ولم يكن للمستخدم الحالي، يتم تجاهله فوراً
-    if (notification.userId != null && notification.userId != currentUserId) {
-      AppLogger.info(
-        '🔕 تجاهل إشعار realtime (موجه للمستخدم ${notification.userId} بينما المستخدم الحالي هو $currentUserId)',
-      );
-      return;
-    }
-
-    // 3. تجاهل الإشعار إذا لم يكن من نفس الدور المحمّل حالياً
-    if (_activeRole != null) {
-      final audience = notification.data?['audience'] as String?;
-      bool isMatch = notification.targetRole == _activeRole || audience == _activeRole;
-      if (_activeRole == 'delivery_company_admin' && audience == 'delivery_office') {
-        isMatch = true;
-      }
-      if (!isMatch) {
-        AppLogger.info(
-          '🔕 تجاهل إشعار realtime (role=${notification.targetRole}, audience=$audience, active=$_activeRole)',
-        );
-        return;
-      }
-    }
-
-    // تجنب التكرار
-    if (_notifications.any((n) => n.id == notification.id)) return;
-
-    _notifications.insert(0, notification);
-    if (!notification.isRead) {
-      _unreadCount++;
-    }
-    notifyListeners();
-
-    // عرض إشعار منبثق للمستخدم مباشرة على منصات التشغيل (بما فيها الويندوز عبر Realtime)
-    NotificationServiceEnhanced.instance.showLocalNotificationDirectly(
-      title: notification.title,
-      body: notification.body,
-      payloadData: notification.data,
-    );
-  }
-
-  void _handleNotificationUpdate(Map<String, dynamic> data) {
-    final updatedNotification = NotificationModel.fromMap(data);
-    final index = _notifications.indexWhere(
-      (n) => n.id == updatedNotification.id,
-    );
-    if (index != -1) {
-      _notifications[index] = updatedNotification;
-      _updateUnreadCount();
-    }
-  }
-
-  void _handleNotificationDelete(String notificationId) {
-    _notifications.removeWhere((n) => n.id == notificationId);
-    _updateUnreadCount();
-  }
-
-  void _updateUnreadCount() {
-    _unreadCount = _notifications.where((n) => !n.isRead).length;
-    notifyListeners();
   }
 }

@@ -10,7 +10,6 @@ import 'package:ell_tall_market/models/order_model.dart';
 import 'package:ell_tall_market/utils/responsive_helper.dart';
 import 'package:ell_tall_market/utils/captain_order_helpers.dart';
 import 'package:ell_tall_market/utils/captain_contact_utils.dart';
-import 'package:ell_tall_market/services/admin_notification_service.dart';
 
 class OrderDeliveryScreen extends StatefulWidget {
   final String orderId;
@@ -1535,19 +1534,18 @@ class _OrderDeliveryScreenState extends State<OrderDeliveryScreen> {
         },
       });
 
-      await AdminNotificationService().notifyAdminOfSystemIssue(
-        issueType: 'captain_delivery_problem',
-        description: problemType,
-        additionalData: {
-          'order_id': _order!.id,
-          'order_status': _order!.status.value,
-          'captain_id': captain.id,
-          'captain_name': captain.fullName,
-          'problem_type': problemType,
-          'details': description.trim(),
-          'reported_at': DateTime.now().toIso8601String(),
-        },
-      );
+      try {
+        final details = description.trim();
+        await supabase.rpc(
+          'report_delivery_notification_issue',
+          params: {
+            'p_order_id': _order!.id,
+            'p_description': details.isEmpty ? problemType : details,
+          },
+        );
+      } catch (error) {
+        AppLogger.warning('تم حفظ البلاغ وتعذر إيصال التنبيه اللحظي', error);
+      }
 
       AppLogger.info('تم إرسال بلاغ مشكلة للكابتن على الطلب ${_order!.id}');
       return true;

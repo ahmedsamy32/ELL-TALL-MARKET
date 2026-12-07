@@ -150,7 +150,7 @@ class StoreWalletService {
       if (userId == null) {
         throw Exception('يجب تسجيل الدخول لإرسال طلب الشحن');
       }
-      final response = await _supabase
+      await _supabase
           .from('store_wallet_topups')
           .insert({
             'store_id': storeId,
@@ -159,26 +159,7 @@ class StoreWalletService {
             'instapay_reference': instapayReference,
             'notes': notes,
             'requested_by': userId,
-          })
-          .select('id')
-          .single();
-
-      final topupId = response['id']?.toString();
-
-      try {
-        final storeName = await _getStoreName(storeId);
-        if (topupId != null) {
-          await NotificationServiceEnhanced.instance
-              .notifyAdminOfTopupRequested(
-                topupId: topupId,
-                storeId: storeId,
-                storeName: storeName,
-                amount: amount,
-              );
-        }
-      } catch (e) {
-        AppLogger.warning('⚠️ Failed to notify admin of topup request', e);
-      }
+          });
       return true;
     } catch (e) {
       AppLogger.error('❌ Error creating topup request', e);
@@ -196,9 +177,6 @@ class StoreWalletService {
         params: {'p_topup_id': topupId, 'p_notes': notes},
       );
       if (response is Map<String, dynamic>) {
-        if (response['success'] == true) {
-          await _notifyTopupReviewed(topupId, status: 'approved');
-        }
         return response;
       }
       return {'success': false, 'error': 'unexpected_response'};
@@ -218,9 +196,6 @@ class StoreWalletService {
         params: {'p_topup_id': topupId, 'p_notes': notes},
       );
       if (response is Map<String, dynamic>) {
-        if (response['success'] == true) {
-          await _notifyTopupReviewed(topupId, status: 'rejected');
-        }
         return response;
       }
       return {'success': false, 'error': 'unexpected_response'};
@@ -256,52 +231,4 @@ class StoreWalletService {
     }
   }
 
-  static Future<void> _notifyTopupReviewed(
-    String topupId, {
-    required String status,
-  }) async {
-    try {
-      final topupResponse = await _supabase
-          .from('store_wallet_topups')
-          .select('store_id, amount, store:stores(name)')
-          .eq('id', topupId)
-          .maybeSingle();
-
-      if (topupResponse == null) return;
-
-      final storeId = topupResponse['store_id'] as String?;
-      if (storeId == null) return;
-
-      final storeName =
-          (topupResponse['store'] as Map<String, dynamic>?)?['name'] ?? 'متجر';
-      final amount = (topupResponse['amount'] as num?)?.toDouble() ?? 0.0;
-
-      await NotificationServiceEnhanced.instance.notifyAdminOfTopupReviewed(
-        topupId: topupId,
-        storeId: storeId,
-        storeName: storeName.toString(),
-        amount: amount,
-        status: status,
-      );
-
-      if (status == 'approved') {
-        await NotificationServiceEnhanced.instance.notifyAdminOfTransaction(
-          storeId: storeId,
-          storeName: storeName.toString(),
-          transactionId: topupId,
-          transactionType: 'deposit',
-          amount: amount,
-        );
-      }
-
-      await NotificationServiceEnhanced.instance.notifyMerchantOfTopupStatus(
-        storeId: storeId,
-        topupId: topupId,
-        amount: amount,
-        status: status,
-      );
-    } catch (e) {
-      AppLogger.warning('⚠️ Failed to notify topup review', e);
-    }
-  }
 }

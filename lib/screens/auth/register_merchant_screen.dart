@@ -22,7 +22,6 @@ import 'package:ell_tall_market/screens/shared/advanced_map_screen.dart';
 import 'package:ell_tall_market/widgets/app_shimmer.dart';
 import 'package:ell_tall_market/services/delivery_zone_pricing_service.dart';
 import 'package:ell_tall_market/models/delivery_zone_pricing_model.dart';
-import 'package:ell_tall_market/services/notification_service.dart';
 import 'package:ell_tall_market/services/permission_service.dart';
 import 'package:ell_tall_market/services/store_service.dart';
 import 'package:ell_tall_market/services/supabase_service.dart';
@@ -1144,20 +1143,6 @@ class _RegisterMerchantScreenState extends State<RegisterMerchantScreen> {
             st,
           );
         }
-      }
-
-      try {
-        await NotificationServiceEnhanced.instance
-            .notifyAdminOfStoreRegistration(
-              storeName: _storeNameController.text.trim(),
-              ownerName: fullName,
-              storeId: null,
-            );
-      } catch (e) {
-        AppLogger.warning(
-          "[RegisterMerchant] ⚠️ فشل إرسال إشعار تسجيل المتجر",
-          e,
-        );
       }
 
       // ملاحظة مهمة: سيتم إنشاء السجلات التالية تلقائياً عبر trigger:

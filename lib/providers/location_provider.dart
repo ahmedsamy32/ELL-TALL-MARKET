@@ -1,6 +1,9 @@
 import 'package:flutter/foundation.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:ell_tall_market/core/logger.dart';
+import 'package:ell_tall_market/models/address_model.dart';
+import 'package:ell_tall_market/services/address_service.dart';
+import 'package:supabase_flutter/supabase_flutter.dart';
 
 /// Location Provider لمشاركة موقع المستخدم عبر التطبيق
 /// يُستخدم لفلترة المتاجر بناءً على نطاق التوصيل
@@ -11,6 +14,9 @@ class LocationProvider with ChangeNotifier {
   bool _isLoading = false;
   String? _error;
   bool _permissionDenied = false;
+  AddressModel? _deliveryAddress;
+  bool _useDeviceForDelivery = false;
+  String? _deviceLocationAccount;
 
   // Getters
   double? get latitude => _latitude;
@@ -20,6 +26,59 @@ class LocationProvider with ChangeNotifier {
   String? get error => _error;
   bool get permissionDenied => _permissionDenied;
   bool get hasLocation => _latitude != null && _longitude != null;
+  String? get _accountId => Supabase.instance.client.auth.currentUser?.id;
+  AddressModel? get deliveryAddress {
+    final address = _deliveryAddress;
+    return address != null && address.clientId == _accountId ? address : null;
+  }
+
+  bool get hasDeliveryLocation => deliveryAddress != null || hasLocation;
+
+  bool get usesDeviceForDelivery =>
+      _useDeviceForDelivery && _deviceLocationAccount == _accountId;
+
+  double? get deliveryLatitude {
+    final address = deliveryAddress;
+    return address == null ? _latitude : address.latitude;
+  }
+
+  double? get deliveryLongitude {
+    final address = deliveryAddress;
+    return address == null ? _longitude : address.longitude;
+  }
+
+  bool get requiresDeliveryAddressConfirmation {
+    final address = deliveryAddress;
+    return address != null &&
+        (!address.hasCoordinates ||
+            address.city.trim().isEmpty ||
+            (address.governorate ?? '').trim().isEmpty);
+  }
+
+  void selectDeliveryAddress(AddressModel? address) {
+    _deliveryAddress = address;
+    _useDeviceForDelivery = address == null;
+    _deviceLocationAccount = _useDeviceForDelivery ? _accountId : null;
+    notifyListeners();
+  }
+
+  Future<void> resolveDefaultDeliveryAddress() async {
+    final userId = _accountId;
+    if (userId == null || deliveryAddress != null || usesDeviceForDelivery) {
+      return;
+    }
+    try {
+      final addresses = await AddressService.getSavedAddresses(userId);
+      if (_accountId == userId &&
+          deliveryAddress == null &&
+          !usesDeviceForDelivery &&
+          addresses.isNotEmpty) {
+        selectDeliveryAddress(addresses.first);
+      }
+    } catch (error) {
+      AppLogger.warning('تعذر تحميل عنوان التوصيل المحفوظ', error);
+    }
+  }
 
   /// الحصول على الموقع الحالي
   Future<bool> getCurrentLocation() async {
@@ -68,7 +127,9 @@ class LocationProvider with ChangeNotifier {
         _longitude = lastPosition.longitude;
         _permissionDenied = false;
         _error = null;
-        AppLogger.info('📍 تم تحديد الموقع المبدئي من الكاش: ($_latitude, $_longitude)');
+        AppLogger.info(
+          '📍 تم تحديد الموقع المبدئي من الكاش: ($_latitude, $_longitude)',
+        );
       }
 
       // 4. الحصول على الموقع المباشر الدقيق
@@ -89,7 +150,9 @@ class LocationProvider with ChangeNotifier {
       } catch (e) {
         // إذا فشل الحصول على الموقع الدقيق، ولكن تم العثور على آخر موقع معروف من الكاش
         if (_latitude != null && _longitude != null) {
-          AppLogger.warning('⚠️ تعذر جلب الموقع المباشر، تم الاعتماد على آخر موقع معروف.');
+          AppLogger.warning(
+            '⚠️ تعذر جلب الموقع المباشر، تم الاعتماد على آخر موقع معروف.',
+          );
           _isLoading = false;
           notifyListeners();
           return true;

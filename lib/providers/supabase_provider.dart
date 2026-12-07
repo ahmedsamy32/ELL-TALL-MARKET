@@ -24,6 +24,7 @@ class SupabaseProvider with ChangeNotifier {
   bool _isProfileMissing = false;
   String? _error;
   StreamSubscription<AuthState>? _authSubscription;
+  Future<void>? _profileLoad;
 
   ProfileModel? get currentProfile => _currentProfile;
   ProfileModel? get currentUserProfile =>
@@ -100,9 +101,15 @@ class SupabaseProvider with ChangeNotifier {
   }
 
   /// Load user profile with retry
-  Future<void> _loadProfile() async {
-    if (_isProfileLoading) return;
+  Future<void> _loadProfile() {
+    return _profileLoad ??= Future<void>.microtask(_fetchProfile).whenComplete(
+      () {
+        _profileLoad = null;
+      },
+    );
+  }
 
+  Future<void> _fetchProfile() async {
     _isProfileLoading = true;
     notifyListeners();
 
@@ -255,34 +262,11 @@ class SupabaseProvider with ChangeNotifier {
   /// Save FCM device token after authentication with correct role
   Future<void> _saveDeviceTokenAfterAuth() async {
     try {
-      // Always save as 'client' first (every user is at minimum a client)
-      await NotificationServiceEnhanced.instance.saveTokenForCurrentUser(
-        role: 'client',
-      );
-
-      // Profile should be loaded by now — save for their specific role
-      if (_currentProfile != null) {
-        final role = _currentProfile!.role;
-        AppLogger.info('🔑 Saving device token for role: $role');
-        if (role == UserRole.admin) {
-          await NotificationServiceEnhanced.instance.saveTokenForCurrentUser(
-            role: 'admin',
-          );
-        } else if (role == UserRole.deliveryCompanyAdmin) {
-          await NotificationServiceEnhanced.instance.saveTokenForCurrentUser(
-            role: 'delivery_company_admin',
-          );
-        } else if (role == UserRole.captain) {
-          await NotificationServiceEnhanced.instance.saveTokenForCurrentUser(
-            role: 'captain',
-          );
-        }
-        // merchant token is saved separately with store_id in merchant dashboard
-      } else {
-        AppLogger.warning(
-          '⚠️ Profile not loaded yet — only client token saved',
-        );
-      }
+      final role = _currentProfile?.role.value;
+      if (role == null) return;
+      final notifications = NotificationServiceEnhanced.instance;
+      notifications.flushPendingNotificationAction();
+      await notifications.saveTokenForCurrentUser(role: role);
     } catch (e) {
       AppLogger.warning('⚠️ Failed to save device token after auth: $e');
     }

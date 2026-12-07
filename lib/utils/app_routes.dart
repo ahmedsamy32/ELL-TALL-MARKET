@@ -178,7 +178,9 @@ class AppRoutes {
       favorites: (_) => const MainNavigationScreen(initialIndex: 2),
 
       merchantDashboard: (_) => const MerchantDashboardScreen(),
-      merchantWallet: (_) => const MerchantWalletScreen(),
+      merchantWallet: (context) => MerchantWalletScreen(
+        storeId: _notificationStoreId(ModalRoute.of(context)?.settings.arguments),
+      ),
       // مهم: استخدم args لتمرير المنتج عند التعديل، وأبقها null عند الإضافة
       addEditProduct: (context) {
         final args = ModalRoute.of(context)?.settings.arguments;
@@ -289,7 +291,7 @@ class AppRoutes {
             return _buildRedirectScreen(context, login);
           }
           if (authProvider.isMerchant) {
-            return const MerchantOrdersScreen();
+            return MerchantOrdersScreen(storeId: _notificationStoreId(settings.arguments));
           }
           return _errorScaffold('Merchant not authenticated');
         },
@@ -431,7 +433,7 @@ class AppRoutes {
               return _buildRedirectScreen(context, login);
             }
             if (authProvider.isMerchant) {
-              return const MerchantProductsScreen();
+              return MerchantProductsScreen(storeId: _notificationStoreId(args));
             }
             return _errorScaffold('Merchant not authenticated');
           },
@@ -448,7 +450,7 @@ class AppRoutes {
               return _buildRedirectScreen(context, login);
             }
             if (authProvider.isMerchant) {
-              return const MerchantOrdersScreen();
+              return MerchantOrdersScreen(storeId: _notificationStoreId(args));
             }
             return _errorScaffold('Merchant not authenticated');
           },
@@ -802,6 +804,11 @@ class AppRoutes {
       (route) => false,
       arguments: arguments,
     );
+  }
+
+  static String? _notificationStoreId(Object? arguments) {
+    final storeId = arguments is Map ? arguments['storeId'] : null;
+    return storeId is String && storeId.isNotEmpty ? storeId : null;
   }
 
   // ===== Route Guards =====

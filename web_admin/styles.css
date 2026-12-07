@@ -647,6 +647,12 @@ body {
   overflow-wrap: anywhere;
 }
 
+.admin-order-toast-message > span:not([hidden]) {
+  display: block;
+  margin-block-start: 4px;
+  font-weight: 400;
+}
+
 .admin-order-toast-actions {
   display: flex;
   flex-wrap: wrap;

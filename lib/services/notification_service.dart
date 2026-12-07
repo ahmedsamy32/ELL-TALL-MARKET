@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 // Removed dart:io for Web compatibility
 import 'dart:math';
@@ -9,11 +10,13 @@ import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:ell_tall_market/models/notification_model.dart';
+import 'package:provider/provider.dart';
+import '../models/notification_delivery.dart';
+import '../providers/supabase_provider.dart';
 import 'package:uuid/uuid.dart';
 import '../core/logger.dart';
 import '../utils/navigation_service.dart';
 import '../utils/app_routes.dart';
-import '../utils/sound_helper.dart';
 
 /// Enhanced NotificationService with comprehensive smart features
 class NotificationServiceEnhanced {
@@ -33,179 +36,136 @@ class NotificationServiceEnhanced {
   final SupabaseClient _supabase = Supabase.instance.client;
 
   // ===== State Management =====
-  bool _isInitialized = false;
+  Future<bool>? _initialization;
+  StreamSubscription<AuthState>? _authSubscription;
+  StreamSubscription<String>? _tokenSubscription;
+  StreamSubscription<RemoteMessage>? _foregroundSubscription;
+  StreamSubscription<RemoteMessage>? _openedSubscription;
+  String? _preferenceUserId;
+  bool _navigationReady = false;
+  Map<String, dynamic>? _pendingAction;
   String? _fcmToken;
   Map<String, dynamic> _userPreferences = {};
   final List<String> _subscribedTopics = [];
 
   /// Track roles that have been registered for this device
-  final Set<String> _activeRoles = {};
+  final Map<String, String?> _activeRoles = {};
+  String? _tokenOwnerId;
+  Future<void> _tokenRegistrations = Future.value();
+  static const _deviceOwnerKey = 'notification_device_owner';
 
   /// Expose FCM token availability
   String? get fcmToken => _fcmToken;
 
   /// حماية من تكرار الإشعارات - تتبع الإشعارات المعروضة مؤخراً
-  final Set<String> _recentlyShownNotifications = {};
-  static const int _maxRecentNotifications = 50;
+  final _presentationHistory = NotificationPresentationHistory();
+  final _systemTapHistory = NotificationPresentationHistory();
 
   // ===== Initialization =====
 
-  /// Initialize the notification service with comprehensive setup
-  Future<bool> initialize() async {
+  bool get _supportsLocalNotifications =>
+      !kIsWeb &&
+      (defaultTargetPlatform == TargetPlatform.android ||
+          defaultTargetPlatform == TargetPlatform.iOS);
+
+  Future<bool> initialize() => _initialization ??= _initialize();
+
+  Future<bool> _initialize() async {
     try {
-      final isSupported = kIsWeb || 
-          defaultTargetPlatform == TargetPlatform.android || 
-          defaultTargetPlatform == TargetPlatform.iOS ||
-          defaultTargetPlatform == TargetPlatform.windows;
-      if (!isSupported) {
-        AppLogger.warning('⚠️ NotificationService: Platform not supported. Skipping initialization.');
-        _isInitialized = true;
-        return false;
-      }
-
-      // Request Web/Desktop notification permissions
-      requestNotificationPermissions();
-
-      if (_isInitialized) return true;
-
-      AppLogger.info('Initializing enhanced notification service...');
-
-      // Initialize Firebase Messaging
-      await _initializeFirebaseMessaging();
-
-      // Initialize Local Notifications
-      await _initializeLocalNotifications();
-
-      // Setup notification handlers
-      await _setupNotificationHandlers();
-
-      // Load user preferences
+      _authSubscription = _supabase.auth.onAuthStateChange.listen((state) {
+        final userId = state.session?.user.id;
+        if (userId != _preferenceUserId) {
+          _presentationHistory.clear();
+          _systemTapHistory.clear();
+          unawaited(_loadUserPreferences());
+        }
+      });
       await _loadUserPreferences();
 
-      // Setup real-time listeners
-      await _setupRealtimeListeners();
-
-      // Initialize notification analytics
+      if (_supportsLocalNotifications) {
+        await _initializeLocalNotifications();
+      }
+      if (_supportsLocalNotifications || kIsWeb) {
+        try {
+          await _initializeFirebaseMessaging();
+          await _setupNotificationHandlers();
+        } catch (error, stackTrace) {
+          AppLogger.error('تعذر تشغيل إشعارات Firebase', error, stackTrace);
+        }
+      }
       await _initializeAnalytics();
-
-      _isInitialized = true;
-      AppLogger.info('Notification service initialized successfully');
-
       return true;
-    } catch (e) {
-      AppLogger.error('❌ Failed to initialize', e);
+    } catch (error, stackTrace) {
+      AppLogger.error('تعذر تهيئة الإشعارات', error, stackTrace);
       return false;
     }
   }
 
-  /// Initialize Firebase Messaging with advanced permissions
   Future<void> _initializeFirebaseMessaging() async {
-    // Request comprehensive permissions
+    _tokenSubscription = _firebaseMessaging.onTokenRefresh.listen(_onTokenRefresh);
     final settings = await _firebaseMessaging.requestPermission(
       alert: true,
-      announcement: true,
       badge: true,
-      carPlay: true,
-      criticalAlert: true,
-      provisional: false,
       sound: true,
     );
-
-    if (settings.authorizationStatus == AuthorizationStatus.authorized) {
-      AppLogger.info('✅ Firebase messaging permissions granted');
-
-      // Get FCM token (save to memory only; DB save happens after auth)
+    if (settings.authorizationStatus == AuthorizationStatus.authorized ||
+        settings.authorizationStatus == AuthorizationStatus.provisional) {
       _fcmToken = await _getFcmToken();
-      if (_fcmToken != null) {
-        AppLogger.info('FCM Token acquired: ${_fcmToken!.substring(0, 20)}...');
-        // Try saving if user is already authenticated (e.g. app restart)
-        final userId = _supabase.auth.currentUser?.id;
-        if (userId != null) {
-          await _saveDeviceToken(_fcmToken!);
-          AppLogger.info(
-            'FCM Token saved to DB for already-authenticated user',
-          );
-        } else {
-          AppLogger.info(
-            'User not yet authenticated — token will be saved after login',
-          );
-        }
-      }
-
-      // Setup token refresh listener
-      _firebaseMessaging.onTokenRefresh.listen(_onTokenRefresh);
-    } else {
-      AppLogger.warning('⚠️ Firebase messaging permissions denied');
     }
   }
 
-  /// Initialize local notifications with platform-specific settings
   Future<void> _initializeLocalNotifications() async {
-    if (kIsWeb) {
-      AppLogger.info('Running on Web: Skipping local notifications configuration');
-      return;
-    }
-    const androidSettings = AndroidInitializationSettings(
-      '@mipmap/ic_launcher',
-    );
-
-    const iosSettings = DarwinInitializationSettings(
-      requestAlertPermission: true,
-      requestBadgePermission: true,
-      requestSoundPermission: true,
-    );
-
     const initSettings = InitializationSettings(
-      android: androidSettings,
-      iOS: iosSettings,
+      android: AndroidInitializationSettings('@mipmap/ic_launcher'),
+      iOS: DarwinInitializationSettings(
+        requestAlertPermission: false,
+        requestBadgePermission: false,
+        requestSoundPermission: false,
+      ),
     );
-
     await _localNotifications.initialize(
       settings: initSettings,
       onDidReceiveNotificationResponse: _onLocalNotificationTapped,
     );
 
-    // Create Android notification channel (required for Android 8.0+)
-    final androidPlugin = _localNotifications
+    final android = _localNotifications
         .resolvePlatformSpecificImplementation<
           AndroidFlutterLocalNotificationsPlugin
         >();
-    if (androidPlugin != null) {
-      const channel = AndroidNotificationChannel(
-        'ell_tall_market',
-        'Ell Tall Market',
-        description: 'إشعارات سوق التل',
-        importance: Importance.high,
-        playSound: true,
-        enableVibration: true,
-        enableLights: true,
-        showBadge: true,
+    if (android != null) {
+      await android.createNotificationChannel(
+        const AndroidNotificationChannel(
+          NotificationDelivery.androidChannelId,
+          'سوق التل',
+          description: 'إشعارات سوق التل',
+          importance: Importance.high,
+        ),
       );
-      await androidPlugin.createNotificationChannel(channel);
-      AppLogger.info('✅ Android notification channel created');
     }
 
-    // iOS foreground notification presentation options
-    await _firebaseMessaging.setForegroundNotificationPresentationOptions(
-      alert: true,
-      badge: true,
-      sound: true,
-    );
+    if (defaultTargetPlatform == TargetPlatform.iOS) {
+      await _firebaseMessaging.setForegroundNotificationPresentationOptions(
+        alert: false,
+        badge: false,
+        sound: false,
+      );
+    }
+
+    final launch = await _localNotifications.getNotificationAppLaunchDetails();
+    if (launch?.didNotificationLaunchApp == true) {
+      final response = launch?.notificationResponse;
+      if (response != null) _onLocalNotificationTapped(response);
+    }
   }
 
-  /// Setup notification message handlers
   Future<void> _setupNotificationHandlers() async {
-    // Foreground messages
-    FirebaseMessaging.onMessage.listen(_handleForegroundMessage);
+    _foregroundSubscription = FirebaseMessaging.onMessage.listen(
+      (message) => unawaited(_handleForegroundMessage(message)),
+    );
+    _openedSubscription = FirebaseMessaging.onMessageOpenedApp.listen(_handleRemoteTap);
 
-    // Background message tap
-    FirebaseMessaging.onMessageOpenedApp.listen(_handleBackgroundMessageTap);
-
-    // App launched from terminated state
     final initialMessage = await _firebaseMessaging.getInitialMessage();
-    if (initialMessage != null) {
-      await _handleAppLaunchedFromNotification(initialMessage);
-    }
+    if (initialMessage != null) _handleRemoteTap(initialMessage);
   }
 
   // ===== Smart Notification Management =====
@@ -568,22 +528,24 @@ class NotificationServiceEnhanced {
     try {
       AppLogger.info('Analyzing notification performance...');
 
-      final query = _supabase.from('notification_analytics').select('*');
+      var query = _supabase
+          .from('notification_analytics')
+          .select(type == null ? '*' : '*, notifications!inner(type)');
 
       if (campaignId != null) {
-        query.eq('campaign_id', campaignId);
+        query = query.eq('campaign_id', campaignId);
       }
 
       if (startDate != null) {
-        query.gte('created_at', startDate.toIso8601String());
+        query = query.gte('created_at', startDate.toIso8601String());
       }
 
       if (endDate != null) {
-        query.lte('created_at', endDate.toIso8601String());
+        query = query.lte('created_at', endDate.toIso8601String());
       }
 
       if (type != null) {
-        query.eq('notification_type', type.value);
+        query = query.eq('notifications.type', type.value);
       }
 
       final analyticsData = await query;
@@ -818,45 +780,66 @@ class NotificationServiceEnhanced {
     String clientId,
     Map<String, dynamic> preferences,
   ) async {
+    if (_supabase.auth.currentUser?.id != clientId) return false;
     try {
-      AppLogger.info('Updating notification preferences for client: $clientId');
-
+      final merged = _mergePreferences(
+        _preferenceUserId == clientId ? _userPreferences : await getUserPreferences(clientId),
+        preferences,
+      );
+      if (_supabase.auth.currentUser?.id != clientId) return false;
       await _supabase.from('client_notification_preferences').upsert({
         'client_id': clientId,
-        'preferences': jsonEncode(preferences),
-        'updated_at': DateTime.now().toIso8601String(),
+        'enabled': merged['enabled'],
+        'types': merged['types'],
+        'channels': merged['channels'],
+        'quiet_hours': merged['quiet_hours'],
+        'frequency_limits': merged['frequency_limits'],
+        'promotion_opted_in_at': merged['promotion_opted_in_at'],
+        'updated_at': DateTime.now().toUtc().toIso8601String(),
       });
-
-      // Update local cache
-      final currentUserId = _supabase.auth.currentUser?.id;
-      if (clientId == currentUserId) {
-        _userPreferences = preferences;
+      if (_supabase.auth.currentUser?.id == clientId) {
+        _userPreferences = merged;
+        _preferenceUserId = clientId;
       }
-
       return true;
-    } catch (e) {
-      AppLogger.error('❌ Failed to update preferences', e);
+    } catch (error) {
+      AppLogger.warning('تعذر حفظ تفضيلات الإشعارات', error);
       return false;
     }
   }
 
-  /// Get user notification preferences
   Future<Map<String, dynamic>> getUserPreferences(String clientId) async {
+    if (_supabase.auth.currentUser?.id != clientId) return _getDefaultPreferences();
     try {
-      // ❌ العمود 'preferences' لا يوجد في الجدول
-      // بدلاً من محاولة جلبه - استخدم التفضيلات الافتراضية
-      // final response = await _supabase
-      //     .from('client_notification_preferences')
-      //     .select('preferences')
-      //     .eq('client_id', clientId)
-      //     .maybeSingle();
-
-      // Return default preferences (since column doesn't exist)
-      return _getDefaultPreferences();
-    } catch (e) {
-      AppLogger.warning('⚠️ Failed to get preferences', e);
+      final row = await _supabase
+          .from('client_notification_preferences')
+          .select('enabled,types,channels,quiet_hours,frequency_limits,promotion_opted_in_at')
+          .eq('client_id', clientId)
+          .maybeSingle();
+      return _mergePreferences(_getDefaultPreferences(), row ?? {});
+    } catch (error) {
+      AppLogger.warning('تعذر تحميل تفضيلات الإشعارات', error);
       return _getDefaultPreferences();
     }
+  }
+
+  Map<String, dynamic> _mergePreferences(
+    Map<String, dynamic> previous,
+    Map<String, dynamic> changes,
+  ) {
+    final defaults = _getDefaultPreferences();
+    return {
+      'enabled': changes['enabled'] ?? previous['enabled'] ?? true,
+      'promotion_opted_in_at': changes.containsKey('promotion_opted_in_at')
+          ? changes['promotion_opted_in_at']
+          : previous['promotion_opted_in_at'],
+      for (final key in ['types', 'channels', 'quiet_hours', 'frequency_limits'])
+        key: {
+          ...(defaults[key] as Map),
+          if (previous[key] is Map) ...(previous[key] as Map),
+          if (changes[key] is Map) ...(changes[key] as Map),
+        },
+    };
   }
 
   /// Subscribe to notification topic
@@ -885,61 +868,23 @@ class NotificationServiceEnhanced {
     }
   }
 
-  // ===== Real-time Features =====
+  void Function(NotificationModel)? _onNewNotificationCallback;
 
-  /// Setup real-time notification listeners
-  Future<void> _setupRealtimeListeners() async {
-    try {
-      final userId = _supabase.auth.currentUser?.id;
-      if (userId == null) return;
-
-      // Listen to new notifications
-      _supabase
-          .channel('notifications:$userId')
-          .onPostgresChanges(
-            event: PostgresChangeEvent.insert,
-            schema: 'public',
-            table: 'notifications',
-            filter: PostgresChangeFilter(
-              type: PostgresChangeFilterType.eq,
-              column: 'user_id', // العمود الصحيح في جدول notifications
-              value: userId,
-            ),
-            callback: _handleRealtimeNotification,
-          )
-          .subscribe();
-
-      AppLogger.info('✅ Real-time listeners setup completed');
-    } catch (e) {
-      AppLogger.warning('⚠️ Failed to setup real-time listeners', e);
-    }
-  }
-
-  /// Handle real-time notification updates
-  /// ⚠️ لا نعرض إشعار محلي هنا - FCM push بيتكفل بالعرض
-  /// Realtime يُستخدم فقط لتحديث واجهة المستخدم (badge, list refresh)
-  void _handleRealtimeNotification(PostgresChangePayload payload) {
-    try {
-      final notification = NotificationModel.fromMap(payload.newRecord);
-
-      // إبلاغ المستمعين بوجود إشعار جديد (لتحديث UI فقط)
-      // لا نعرض local notification لأن FCM push هيوصل الإشعار
-      _onNewNotificationCallback?.call(notification);
-
-      AppLogger.info(
-        '📱 Real-time notification received (UI update only): ${notification.title}',
-      );
-    } catch (e) {
-      AppLogger.error('❌ Failed to handle real-time notification', e);
-    }
-  }
-
-  /// Callback for new notifications (UI updates)
-  Function(NotificationModel)? _onNewNotificationCallback;
-
-  /// Set callback for new notification events (for UI updates like badge count)
-  void onNewNotification(Function(NotificationModel) callback) {
+  void onNewNotification(void Function(NotificationModel) callback) {
     _onNewNotificationCallback = callback;
+  }
+
+  Future<void> handleRealtimeNotification(NotificationModel notification) async {
+    _onNewNotificationCallback?.call(notification);
+    if (WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed) {
+      return;
+    }
+    await _presentNotification(
+      id: notification.id,
+      title: notification.title,
+      body: notification.body,
+      data: notification.actionData,
+    );
   }
 
   // ===== Analytics & Tracking =====
@@ -1063,530 +1008,414 @@ class NotificationServiceEnhanced {
   Map<String, dynamic> _getDefaultPreferences() {
     return {
       'enabled': true,
-      'types': {'order': true, 'promotion': true, 'system': true},
+      'types': {'order': true, 'promotion': false, 'system': true, 'order_level': 'all'},
       'channels': {'push': true, 'local': true, 'in_app': true},
       'quiet_hours': {'enabled': false, 'start': '22:00', 'end': '08:00'},
       'frequency_limits': {'daily_max': 10, 'weekly_max': 50},
     };
   }
 
-  /// Save device token to database with role separation
-  /// Each user can register their token for different roles:
-  /// - client: for customer notifications (default)
-  /// - merchant: for store order notifications (uses store_id)
-  /// - admin: for system/admin notifications
-  /// - captain: for delivery notifications
   Future<void> _saveDeviceToken(
     String token, {
-    String role = 'client',
+    required String userId,
+    required String role,
     String? storeId,
   }) async {
-    try {
-      final userId = _supabase.auth.currentUser?.id;
-      if (userId == null) return;
-
-      final deviceType = kIsWeb ? 'web' : 'mobile';
-
-      // حذف أي سجلات قديمة لنفس التوكن من مستخدمين آخرين
-      // لمنع وصول إشعارات مستخدم سابق على نفس الجهاز
-      await _supabase
-          .from('device_tokens')
-          .delete()
-          .neq('client_id', userId)
-          .eq('token', token);
-
-      final tokenData = <String, dynamic>{
-        'client_id': userId,
-        'token': token,
-        'platform': deviceType,
-        'role': role,
-        'app_version': '1.0.0',
-        'updated_at': DateTime.now().toIso8601String(),
-      };
-
-      if (storeId != null) {
-        tokenData['store_id'] = storeId;
-      }
-
-      await _supabase
-          .from('device_tokens')
-          .upsert(
-            tokenData,
-            onConflict: storeId != null
-                ? 'store_id,token'
-                : 'client_id,token,role',
-          );
-    } catch (e) {
-      AppLogger.warning('⚠️ Failed to save device token (role: $role)', e);
-    }
+    if (_supabase.auth.currentUser?.id != userId) return;
+    await _supabase.from('device_tokens').upsert({
+      'client_id': userId,
+      'token': token,
+      'platform': kIsWeb ? 'web' : 'mobile',
+      'role': role,
+      'store_id': storeId,
+      'updated_at': DateTime.now().toUtc().toIso8601String(),
+    }, onConflict: 'client_id,token,role');
   }
 
-  /// Retrieve the FCM token safely, supporting VAPID key on Web
   Future<String?> _getFcmToken() async {
+    if (!kIsWeb && !_supportsLocalNotifications) return null;
     try {
-      final isSupported = kIsWeb || 
-          defaultTargetPlatform == TargetPlatform.android || 
-          defaultTargetPlatform == TargetPlatform.iOS;
-      if (!isSupported) {
-        return null;
-      }
-
       if (kIsWeb) {
-        final vapidKey = dotenv.env['FCM_VAPID_KEY'];
-        if (vapidKey != null && vapidKey.trim().isNotEmpty) {
-          AppLogger.info('Fetching FCM token on Web using VAPID Key: ${vapidKey.substring(0, min(10, vapidKey.length))}...');
-          return await _firebaseMessaging.getToken(vapidKey: vapidKey);
-        } else {
-          AppLogger.warning(
-            '⚠️ FCM VAPID Key is missing in .env (add FCM_VAPID_KEY=your_public_key). '
-            'Attempting to retrieve Web FCM token without VAPID key...'
-          );
-          return await _firebaseMessaging.getToken();
-        }
-      } else {
-        return await _firebaseMessaging.getToken();
+        final key = dotenv.env['FCM_VAPID_KEY']?.trim();
+        return await _firebaseMessaging.getToken(
+          vapidKey: key == null || key.isEmpty ? null : key,
+        );
       }
-    } catch (e) {
-      AppLogger.error('❌ Failed to retrieve FCM token', e);
+      return await _firebaseMessaging.getToken();
+    } catch (error) {
+      AppLogger.warning('تعذر الحصول على معرّف جهاز الإشعارات', error);
       return null;
     }
   }
 
-  /// حفظ device token للمستخدم الحالي مع الدور المناسب
-  /// يتم استدعاؤها بعد تسجيل الدخول أو عند تغير حالة المصادقة
-  Future<void> saveTokenForCurrentUser({String role = 'client'}) async {
-    try {
-      final userId = _supabase.auth.currentUser?.id;
-      if (userId == null) {
-        AppLogger.warning('⚠️ Cannot save token: no authenticated user');
-        return;
-      }
+  Future<void> saveTokenForCurrentUser({String role = 'client'}) =>
+      _registerToken(role);
 
-      // If FCM token not yet available, try to get it
+  Future<void> saveDeviceTokenForStore(String storeId) =>
+      _registerToken('merchant', storeId: storeId);
+
+  Future<void> saveDeviceTokenForRole(String role) => _registerToken(role);
+
+  Future<void> _registerToken(String role, {String? storeId}) {
+    final userId = _supabase.auth.currentUser?.id;
+    if (userId == null || (!kIsWeb && !_supportsLocalNotifications)) {
+      return Future.value();
+    }
+    _tokenRegistrations = _tokenRegistrations.then(
+      (_) => _registerTokenForUser(userId, role, storeId),
+    );
+    return _tokenRegistrations;
+  }
+
+  Future<void> _registerTokenForUser(String userId, String role, String? storeId) async {
+    if (_supabase.auth.currentUser?.id != userId) return;
+    try {
+      final preferences = await SharedPreferences.getInstance();
+      final previousOwner = preferences.getString(_deviceOwnerKey);
+      if (previousOwner != null && previousOwner != userId) {
+        _activeRoles.clear();
+        _tokenOwnerId = null;
+        _fcmToken = null;
+        await _firebaseMessaging.deleteToken();
+      }
       _fcmToken ??= await _getFcmToken();
-
-      if (_fcmToken == null) {
-        AppLogger.warning('⚠️ Cannot save token: FCM token unavailable');
-        return;
+      final token = _fcmToken;
+      if (token == null || _supabase.auth.currentUser?.id != userId) return;
+      if (_tokenOwnerId != userId) {
+        _activeRoles.clear();
+        _tokenOwnerId = userId;
       }
-
-      await _saveDeviceToken(_fcmToken!, role: role);
-      _activeRoles.add(role);
-      AppLogger.info('✅ Device token saved for user $userId with role: $role');
-    } catch (e) {
-      AppLogger.error(
-        '❌ Failed to save token for current user (role: $role)',
-        e,
+      final scopedStoreId = storeId ?? _activeRoles[role];
+      _activeRoles[role] = scopedStoreId;
+      await _saveDeviceToken(
+        token,
+        userId: userId,
+        role: role,
+        storeId: scopedStoreId,
       );
-    }
-  }
-
-  /// تسجيل device token للمتجر (إشعارات الطلبات)
-  Future<void> saveDeviceTokenForStore(String storeId) async {
-    try {
-      final token = _fcmToken;
-      if (token == null) {
-        AppLogger.warning('⚠️ No FCM token available');
-        return;
+      if (_supabase.auth.currentUser?.id == userId) {
+        await preferences.setString(_deviceOwnerKey, userId);
       }
-
-      await _saveDeviceToken(token, role: 'merchant', storeId: storeId);
-      _activeRoles.add('merchant');
-      AppLogger.info('✅ Device token saved for store: $storeId');
-    } catch (e) {
-      AppLogger.error('❌ Failed to save device token for store', e);
+    } catch (error) {
+      AppLogger.warning('تعذر تسجيل الجهاز لدور الإشعارات', error);
     }
   }
 
-  /// تسجيل device token لدور معين (admin / captain)
-  Future<void> saveDeviceTokenForRole(String role) async {
-    try {
-      final token = _fcmToken;
-      if (token == null) {
-        AppLogger.warning('⚠️ No FCM token available');
-        return;
-      }
-
-      await _saveDeviceToken(token, role: role);
-      _activeRoles.add(role);
-      AppLogger.info('✅ Device token saved for role: $role');
-    } catch (e) {
-      AppLogger.error('❌ Failed to save device token for role: $role', e);
-    }
-  }
-
-  /// حذف device token للمستخدم الحالي من قاعدة البيانات عند تسجيل الخروج
-  /// يمنع وصول إشعارات المستخدم القديم للمستخدم الجديد على نفس الجهاز
   Future<void> removeDeviceTokenForCurrentUser() async {
-    try {
-      final userId = _supabase.auth.currentUser?.id;
-      final token = _fcmToken;
+    await _tokenRegistrations;
+    final userId = _supabase.auth.currentUser?.id;
+    final token = _fcmToken;
+    _tokenOwnerId = null;
+    _fcmToken = null;
+    _activeRoles.clear();
+    _pendingAction = null;
+    _presentationHistory.clear();
+    _systemTapHistory.clear();
+    if (!_supportsLocalNotifications && !kIsWeb) return;
 
-      if (userId == null || token == null) {
-        AppLogger.warning(
-          '⚠️ Cannot remove token: missing userId or FCM token',
-        );
-        return;
+    if (userId != null && token != null) {
+      try {
+        await _supabase
+            .from('device_tokens')
+            .delete()
+            .eq('client_id', userId)
+            .eq('token', token);
+      } catch (error) {
+        AppLogger.warning('تعذر إزالة تسجيل جهاز الإشعارات', error);
       }
-
-      // حذف كل سجلات هذا التوكن لهذا المستخدم (كل الأدوار)
-      await _supabase
-          .from('device_tokens')
-          .delete()
-          .eq('client_id', userId)
-          .eq('token', token);
-
-      // مسح الأدوار المسجلة محلياً
-      _activeRoles.clear();
-
-      AppLogger.info('✅ Device tokens removed for user $userId on logout');
-    } catch (e) {
-      AppLogger.warning('⚠️ Failed to remove device token on logout', e);
+    }
+    try {
+      await _firebaseMessaging.deleteToken();
+      final preferences = await SharedPreferences.getInstance();
+      await preferences.remove(_deviceOwnerKey);
+      if (_supportsLocalNotifications) await _localNotifications.cancelAll();
+    } catch (error) {
+      AppLogger.warning('تعذر إبطال تسجيل الجهاز في Firebase', error);
     }
   }
 
-  /// إلغاء الاشتراك من جميع المواضيع عند تسجيل الخروج
   Future<void> unsubscribeFromAllTopics() async {
-    try {
-      for (final topic in List<String>.from(_subscribedTopics)) {
+    if (!_supportsLocalNotifications) return;
+    for (final topic in List<String>.of(_subscribedTopics)) {
+      try {
         await _firebaseMessaging.unsubscribeFromTopic(topic);
+        _subscribedTopics.remove(topic);
+      } catch (error) {
+        AppLogger.warning('تعذر إلغاء تسجيل موضوع الإشعارات', error);
       }
-      _subscribedTopics.clear();
-      AppLogger.info('✅ Unsubscribed from all topics on logout');
-    } catch (e) {
-      AppLogger.warning('⚠️ Failed to unsubscribe from topics', e);
     }
   }
 
-  /// Handle token refresh — re-save for ALL active roles
-  void _onTokenRefresh(String token) {
+  Future<void> _onTokenRefresh(String token) async {
+    final previous = _fcmToken;
     _fcmToken = token;
-    AppLogger.info(
-      '🔄 FCM Token refreshed — updating ${_activeRoles.length} active role(s)',
-    );
-
-    if (_activeRoles.isEmpty) {
-      // Fallback: save as client if no roles registered yet
-      _saveDeviceToken(token);
-    } else {
-      // Re-save for every role the user has registered
-      for (final role in _activeRoles) {
-        _saveDeviceToken(token, role: role);
-      }
-    }
-  }
-
-  /// Handle foreground messages
-  /// على Android، إشعارات FCM لا تظهر تلقائياً عندما التطبيق مفتوح
-  /// لذلك نعرضها كـ Local Notification
-  void _handleForegroundMessage(RemoteMessage message) {
-    AppLogger.info('📱 Foreground message: ${message.notification?.title}');
-
-    // عرض إشعار محلي لأن Android لا يعرض FCM notifications في foreground
-    _showLocalNotification(message);
-
-    // Track analytics
-    trackNotificationInteraction(
-      notificationId: message.messageId ?? 'unknown',
-      action: 'received_foreground',
-      additionalData: message.data,
-    );
-  }
-
-  /// عرض إشعار محلي من رسالة FCM
-  Future<void> _showLocalNotification(RemoteMessage message) async {
-    if (kIsWeb) {
-      AppLogger.info('Running on Web: Skipping local notification display');
-      return;
-    }
+    final userId = _supabase.auth.currentUser?.id;
+    if (userId == null || _tokenOwnerId != userId) return;
     try {
-      final notification = message.notification;
-      if (notification == null) return;
-
-      // إنشاء مفتاح فريد للإشعار لمنع التكرار
-      final notifKey =
-          message.data['notification_id'] ??
-          message.messageId ??
-          '${notification.title}_${notification.body}';
-
-      // تحقق من عدم عرض نفس الإشعار مسبقاً
-      if (_recentlyShownNotifications.contains(notifKey)) {
-        AppLogger.info('⏭️ تم تخطي إشعار مكرر: $notifKey');
-        return;
+      for (final scope in Map<String, String?>.of(_activeRoles).entries) {
+        await _saveDeviceToken(
+          token,
+          userId: userId,
+          role: scope.key,
+          storeId: scope.value,
+        );
       }
-
-      // إضافة للقائمة وتنظيف القديم
-      _recentlyShownNotifications.add(notifKey);
-      if (_recentlyShownNotifications.length > _maxRecentNotifications) {
-        _recentlyShownNotifications.remove(_recentlyShownNotifications.first);
+      if (previous != null && previous != token && _supabase.auth.currentUser?.id == userId) {
+        await _supabase
+            .from('device_tokens')
+            .delete()
+            .eq('client_id', userId)
+            .eq('token', previous);
       }
-
-      // استخدام ID ثابت من بيانات الإشعار لمنع التكرار من النظام
-      final notifId = notifKey.hashCode & 0x7FFFFFFF;
-
-      const androidDetails = AndroidNotificationDetails(
-        'ell_tall_market',
-        'Ell Tall Market',
-        channelDescription: 'إشعارات سوق التل',
-        importance: Importance.high,
-        priority: Priority.high,
-        playSound: true,
-        enableVibration: true,
-        showWhen: true,
-        icon: '@mipmap/ic_launcher',
-      );
-
-      const iosDetails = DarwinNotificationDetails(
-        presentAlert: true,
-        presentBadge: true,
-        presentSound: true,
-      );
-
-      const details = NotificationDetails(
-        android: androidDetails,
-        iOS: iosDetails,
-      );
-
-      await _localNotifications.show(
-        id: notifId,
-        title: notification.title ?? 'سوق التل',
-        body: notification.body ?? '',
-        notificationDetails: details,
-        payload: message.data.isNotEmpty ? jsonEncode(message.data) : null,
-      );
-    } catch (e) {
-      AppLogger.error('❌ Failed to show local notification', e);
+    } catch (error) {
+      AppLogger.warning('تعذر تحديث معرّف جهاز الإشعارات', error);
     }
   }
 
-  /// عرض إشعار محلي مباشرة (يستخدم للويندوز والمنصات الأخرى عند استلام إشعار Realtime)
-  Future<void> showLocalNotificationDirectly({
+  Future<void> _handleForegroundMessage(RemoteMessage message) async {
+    final id = NotificationDelivery.identifier(message.data, messageId: message.messageId);
+    if (id == null) return;
+    final data = await _authorizedNotificationData(message.data);
+    if (data == null) return;
+    final notification = message.notification;
+    final title = notification?.title ?? data['title'];
+    final body = notification?.body ?? data['body'] ?? data['message'];
+    if (body is! String || body.isEmpty) return;
+    await _presentNotification(
+      id: id,
+      title: title is String ? title : 'سوق التل',
+      body: body,
+      data: data,
+    );
+  }
+
+  Future<Map<String, dynamic>?> _authorizedNotificationData(
+    Map<String, dynamic> data,
+  ) async {
+    final userId = _supabase.auth.currentUser?.id;
+    if (userId == null) return null;
+    final recipient = data['user_id'];
+    if (recipient is String && recipient.isNotEmpty) {
+      return recipient == userId ? data : null;
+    }
+
+    // Older pushes have a row id but may have no recipient in their payload.
+    final rowId = NotificationDelivery.identifier(data);
+    if (rowId == null) return null;
+    try {
+      final row = await _supabase
+          .from('notifications')
+          .select()
+          .eq('id', rowId)
+          .maybeSingle();
+      if (row == null || _supabase.auth.currentUser?.id != userId) return null;
+      return NotificationModel.fromMap(row).actionData;
+    } catch (error) {
+      AppLogger.warning('تعذر التحقق من مستلم الإشعار', error);
+      return null;
+    }
+  }
+
+  Future<void> _presentNotification({
+    required String id,
     required String title,
     required String body,
-    Map<String, dynamic>? payloadData,
+    required Map<String, dynamic> data,
   }) async {
+    final userId = _supabase.auth.currentUser?.id;
+    if (userId == null || (data['user_id'] != null && data['user_id'] != userId)) {
+      return;
+    }
+    final channel = _supportsLocalNotifications ? 'local' : 'in_app';
+    if (!NotificationDelivery.allowsPresentation(
+          preferences: _preferenceUserId == userId ? _userPreferences : _getDefaultPreferences(),
+          data: data,
+          channel: channel,
+        ) ||
+        !_presentationHistory.claim(id)) {
+      return;
+    }
+
     try {
-      // 1. Show in-app banner toast ONLY on Web and Desktop (disabled on Mobile to avoid duplicate alerts with status bar notifications)
-      final isMobile = !kIsWeb &&
-          (defaultTargetPlatform == TargetPlatform.android ||
-              defaultTargetPlatform == TargetPlatform.iOS);
-      final context = NavigationService.navigatorKey.currentContext;
-      if (!isMobile && context != null) {
-        ScaffoldMessenger.of(context).showSnackBar(
+      if (_supportsLocalNotifications) {
+        const details = NotificationDetails(
+          android: AndroidNotificationDetails(
+            NotificationDelivery.androidChannelId,
+            'سوق التل',
+            channelDescription: 'إشعارات سوق التل',
+            importance: Importance.high,
+            priority: Priority.high,
+            icon: '@mipmap/ic_launcher',
+          ),
+          iOS: DarwinNotificationDetails(
+            presentAlert: true,
+            presentBadge: true,
+            presentSound: true,
+          ),
+        );
+        await _localNotifications.show(
+          id: NotificationDelivery.localId(id),
+          title: title,
+          body: body,
+          notificationDetails: details,
+          payload: jsonEncode(data),
+        );
+      } else {
+        final context = NavigationService.navigatorKey.currentContext;
+        if (context == null || !context.mounted) return;
+        ScaffoldMessenger.maybeOf(context)?.showSnackBar(
           SnackBar(
-            content: Row(
-              children: [
-                Icon(
-                  Icons.notifications_active_rounded,
-                  color: Theme.of(context).colorScheme.onPrimary,
-                  size: 28,
-                ),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        title,
-                        style: TextStyle(
-                          fontWeight: FontWeight.bold,
-                          color: Theme.of(context).colorScheme.onPrimary,
-                          fontSize: 14,
-                        ),
-                      ),
-                      const SizedBox(height: 2),
-                      Text(
-                        body,
-                        style: TextStyle(
-                          color: Theme.of(context).colorScheme.onPrimary.withAlpha(220),
-                          fontSize: 12,
-                        ),
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                    ],
-                  ),
-                ),
-              ],
-            ),
-            behavior: SnackBarBehavior.floating,
-            backgroundColor: Theme.of(context).colorScheme.primary,
-            duration: const Duration(seconds: 6),
+            content: Text('$title\n$body'),
             action: SnackBarAction(
               label: 'عرض',
-              textColor: Theme.of(context).colorScheme.onPrimary,
-              onPressed: () {
-                if (payloadData != null) {
-                  handleNotificationAction(payloadData);
-                }
-              },
+              onPressed: () => handleNotificationAction(data),
             ),
           ),
         );
       }
-
-      // 2. Play alert notification sound (uses Web Audio API / JS Audio on Web, Windows system sound on Desktop)
-      playNotificationSound();
-
-      // 3. Show native OS desktop notification toast (WhatsApp Web/Desktop style)
-      showPlatformDesktopNotification(title: title, body: body);
-
-      // 3. For mobile devices, show native local notification popup in status bar
-      if (!kIsWeb) {
-        final notifId = (title + body).hashCode & 0x7FFFFFFF;
-
-        const androidDetails = AndroidNotificationDetails(
-          'ell_tall_market',
-          'Ell Tall Market',
-          channelDescription: 'إشعارات سوق التل',
-          importance: Importance.high,
-          priority: Priority.high,
-          playSound: true,
-          enableVibration: true,
-        );
-
-        const iosDetails = DarwinNotificationDetails(
-          presentAlert: true,
-          presentBadge: true,
-          presentSound: true,
-        );
-
-        const details = NotificationDetails(
-          android: androidDetails,
-          iOS: iosDetails,
-        );
-
-        await _localNotifications.show(
-          id: notifId,
-          title: title,
-          body: body,
-          notificationDetails: details,
-          payload: payloadData != null ? jsonEncode(payloadData) : null,
-        );
-      }
-    } catch (e) {
-      AppLogger.error('❌ Failed to show direct local notification', e);
+    } catch (error, stackTrace) {
+      AppLogger.error('تعذر عرض الإشعار', error, stackTrace);
     }
   }
 
-  /// Handle background message tap
-  void _handleBackgroundMessageTap(RemoteMessage message) {
-    AppLogger.info('🔄 Background message tap: ${message.notification?.title}');
-
-    // Track analytics
-    trackNotificationInteraction(
-      notificationId: message.messageId ?? 'unknown',
-      action: 'opened_background',
-      additionalData: message.data,
-    );
-
-    // Handle navigation if needed
-    handleNotificationAction(message.data);
+  void _handleRemoteTap(RemoteMessage message) {
+    _queueSystemTap(message.data, messageId: message.messageId);
   }
 
-  /// Handle app launched from notification
-  Future<void> _handleAppLaunchedFromNotification(RemoteMessage message) async {
-    AppLogger.info(
-      '🚀 App launched from notification: ${message.notification?.title}',
-    );
-
-    // Track analytics
-    trackNotificationInteraction(
-      notificationId: message.messageId ?? 'unknown',
-      action: 'app_launched',
-      additionalData: message.data,
-    );
-
-    // Handle navigation if needed
-    handleNotificationAction(message.data);
-  }
-
-  /// Handle local notification tap
   void _onLocalNotificationTapped(NotificationResponse response) {
-    AppLogger.info('👆 Local notification tapped: ${response.id}');
-
-    if (response.payload != null) {
-      final data = jsonDecode(response.payload!);
-      handleNotificationAction(data);
-
-      // Track analytics
-      trackNotificationInteraction(
-        notificationId: response.id.toString(),
-        action: 'local_tapped',
-        additionalData: data,
-      );
+    final payload = response.payload;
+    if (payload == null) return;
+    try {
+      final data = jsonDecode(payload);
+      if (data is Map<String, dynamic>) _queueSystemTap(data);
+    } on FormatException {
+      AppLogger.warning('تعذر قراءة بيانات الإشعار');
     }
   }
 
-  /// Handle notification actions (navigation, etc.) publicly so screens can use it
+  void _queueSystemTap(Map<String, dynamic> data, {String? messageId}) {
+    final id = NotificationDelivery.identifier(data, messageId: messageId);
+    if (id != null && !_systemTapHistory.claim(id)) return;
+    handleNotificationAction(data);
+  }
+
+  void completeStartupNavigation() {
+    _navigationReady = true;
+    flushPendingNotificationAction();
+  }
+
+  void flushPendingNotificationAction() {
+    final pending = _pendingAction;
+    if (pending == null) return;
+    _pendingAction = null;
+    handleNotificationAction(pending);
+  }
+
   void handleNotificationAction(Map<String, dynamic> data) {
-    try {
-      final actionUrl =
-          data['action_url'] as String? ??
-          data['actionUrl'] as String? ??
-          data['actionRoute'] as String?;
-      final targetRole = data['target_role'] as String?;
-      final type = data['type'] as String?;
+    final context = NavigationService.navigatorKey.currentContext;
+    final recipient = data['user_id'];
+    final userId = _supabase.auth.currentUser?.id;
+    if (userId != null && recipient is String && recipient != userId) return;
+    if (!_navigationReady || context == null || !context.mounted) {
+      _pendingAction = data;
+      return;
+    }
+    if (userId == null) return;
+    final profile = context.read<SupabaseProvider>().currentProfile;
+    if (profile == null || profile.id != userId) {
+      _pendingAction = data;
+      return;
+    }
+    final role = profile.role.value;
+    final targetRole = NotificationDelivery.normalizedRole(
+      data['target_role'] ?? data['audience'],
+    );
+    if (targetRole != null && targetRole != role) return;
 
-      AppLogger.info('$_logTag Handling notification action: data=$data');
+    final event = data['event'] ?? data['type'];
+    final category = data['notification_type'] ?? data['category'];
+    final orderId = data['order_id'];
+    final orderGroupId = data['order_group_id'];
+    final isOrder = orderId is String &&
+        orderId.isNotEmpty &&
+        (category == 'order' ||
+            event is String && (event.startsWith('order_') ||
+                event.startsWith('delivery_company_order_') ||
+                event == 'new_order' ||
+                event == 'available_order'));
 
-      // أولاً: استخدام المسار المباشر إذا تم تمريره في الإشعار
-      if (actionUrl != null && actionUrl.isNotEmpty) {
-        NavigationService.navigateTo(actionUrl);
-        return;
-      }
-
-      // ثانياً: التوجيه الذكي بناءً على النوع ودور المستخدم في حالة عدم وجود actionUrl
-      if (type == 'new_order' ||
-          type == 'order_status_change' ||
-          type == 'available_order') {
-        if (targetRole == 'merchant') {
-          // التاجر -> شاشة طلبات المتجر
-          NavigationService.navigateTo(AppRoutes.merchantOrders);
-        } else if (targetRole == 'admin') {
-          // مدير النظام -> إدارة الطلبات
-          NavigationService.navigateTo(AppRoutes.manageOrders);
-        } else if (targetRole == 'captain' ||
-            targetRole == 'delivery_company_admin' ||
-            data['audience'] == 'delivery_office') {
-          // مكتب التوصيل أو الكابتن
-          if (data['audience'] == 'delivery_office' ||
-              targetRole == 'delivery_company_admin') {
-            NavigationService.navigateTo(AppRoutes.deliveryCompanyDashboard);
-          } else {
-            NavigationService.navigateTo(AppRoutes.captainOrders);
-          }
-        } else {
-          // العميل العادي -> تتبع الطلب
-          NavigationService.navigateTo(AppRoutes.orderHistory);
+    var route = AppRoutes.notifications;
+    Object? arguments;
+    switch (role) {
+      case 'client':
+        if (event == 'order_created' && orderGroupId is String && orderGroupId.isNotEmpty) {
+          route = AppRoutes.orderTracking;
+          arguments = {'orderGroupId': orderGroupId};
+        } else if (isOrder) {
+          route = AppRoutes.orderTracking;
+          arguments = {
+            'orderId': orderId,
+            if (data['order_number'] case final String orderNumber)
+              'orderNumber': orderNumber,
+          };
+        } else if (event is String && event.startsWith('order_')) {
+          route = AppRoutes.orderHistory;
+        } else if (event == 'promotion_published') {
+          route = AppRoutes.home;
         }
-        return;
-      }
-
-      // توجيه افتراضي في حالة عدم تطابق الشروط السابقة
-      AppLogger.info('$_logTag Navigating to default notifications screen');
-      NavigationService.navigateTo(AppRoutes.notifications);
-    } catch (e) {
-      if (kDebugMode) {
-        AppLogger.warning('⚠️ Failed to handle notification action', e);
-      }
+      case 'merchant':
+        if (isOrder || event == 'fbs_product_sold') {
+          route = AppRoutes.merchantOrders;
+        } else if (event is String &&
+            (event.startsWith('wallet_') || event.startsWith('store_wallet_'))) {
+          route = AppRoutes.merchantWallet;
+        } else if (event is String &&
+            (event.startsWith('product_') || event.startsWith('warehouse_stock_'))) {
+          route = AppRoutes.merchantProducts;
+        } else if (event is String &&
+            (event.startsWith('subscription_') || event.startsWith('merchant_'))) {
+          route = AppRoutes.merchantDashboard;
+        }
+        final storeId = data['store_id'];
+        if (storeId is String && storeId.isNotEmpty) {
+          arguments = {'storeId': storeId};
+        }
+      case 'captain':
+        if (isOrder) {
+          route = AppRoutes.orderDelivery;
+          arguments = {'orderId': orderId};
+        } else if (event == 'captain_settlement_paid') {
+          route = AppRoutes.captainWallet;
+        }
+      case 'delivery_company_admin':
+        route = AppRoutes.deliveryCompanyDashboard;
+      case 'admin':
+        if (isOrder) {
+          route = AppRoutes.manageOrders;
+        } else if (event is String &&
+            (event.contains('topup') || event == 'financial_transaction')) {
+          route = AppRoutes.storeWalletTopups;
+        } else if (event is String && event.startsWith('product_')) {
+          route = AppRoutes.manageProducts;
+        } else if (event is String &&
+            (event.startsWith('merchant_') || event == 'store_registration')) {
+          route = AppRoutes.manageUsers;
+        }
+    }
+    if (AppRoutes.canAccessRoute(context, route)) {
+      unawaited(NavigationService.navigateTo(route, arguments: arguments));
     }
   }
 
-  /// Load user preferences from database
   Future<void> _loadUserPreferences() async {
-    try {
-      final userId = _supabase.auth.currentUser?.id;
-      if (userId != null) {
-        _userPreferences = await getUserPreferences(userId);
-      }
-    } catch (e) {
-      AppLogger.warning('⚠️ Failed to load user preferences', e);
-    }
+    final userId = _supabase.auth.currentUser?.id;
+    _preferenceUserId = userId;
+    _userPreferences = _getDefaultPreferences();
+    if (userId == null) return;
+    final preferences = await getUserPreferences(userId);
+    if (_supabase.auth.currentUser?.id == userId) _userPreferences = preferences;
   }
 
-  /// Initialize analytics system
   Future<void> _initializeAnalytics() async {
     try {
       // Setup analytics tables if needed
@@ -2129,7 +1958,7 @@ class NotificationServiceEnhanced {
   }) async {
     try {
       AppLogger.info('Sending topup review notification to admins');
-      final statusLabel = status == 'approved' ? 'مقبول' : 'مرفوض';
+      final statusLabel = status == 'approved' ? 'قبول' : 'رفض';
       return await _sendNotificationToAdmins(
         title: '🧾 مراجعة طلب شحن',
         message:
@@ -2349,11 +2178,20 @@ class NotificationServiceEnhanced {
     required double amount,
   }) async {
     try {
+      final transactionLabel = switch (transactionType) {
+        'deposit' || 'topup' => 'إيداع في المحفظة',
+        'withdrawal' => 'سحب من المحفظة',
+        'commission' => 'خصم عمولة',
+        'settlement' => 'تسوية مالية',
+        'credit' => 'إضافة رصيد',
+        'debit' => 'خصم رصيد',
+        _ => 'معاملة مالية',
+      };
       AppLogger.info('Sending transaction notification to admins');
       return await _sendNotificationToAdmins(
         title: '💳 معاملة مالية جديدة',
         message:
-            'تم تسجيل $transactionType بقيمة ${amount.toStringAsFixed(0)} ج.م',
+            'تم تسجيل $transactionLabel بقيمة ${amount.toStringAsFixed(2)} ج.م',
         type: NotificationType.system,
         priority: NotificationPriority.normal,
         data: {
@@ -2408,7 +2246,9 @@ class NotificationServiceEnhanced {
       AppLogger.info('Sending system issue notification to admins');
       return await _sendNotificationToAdmins(
         title: '🚨 مشكلة في النظام',
-        message: '$issueType: $description',
+        message: description.trim().isEmpty
+            ? 'تم تسجيل بلاغ يحتاج إلى مراجعة.'
+            : description.trim(),
         type: NotificationType.system,
         priority: NotificationPriority.high,
         data: {
@@ -2924,15 +2764,12 @@ class NotificationServiceEnhanced {
     return 'متجر $trimmed';
   }
 
-  /// Cleanup resources
   Future<void> dispose() async {
-    try {
-      // Cancel subscriptions and cleanup resources
-      await _supabase.removeAllChannels();
-      AppLogger.info('♻️ Notification service disposed');
-    } catch (e) {
-      AppLogger.warning('⚠️ Error during disposal', e);
-    }
+    await _authSubscription?.cancel();
+    await _tokenSubscription?.cancel();
+    await _foregroundSubscription?.cancel();
+    await _openedSubscription?.cancel();
+    _initialization = null;
   }
 }
 

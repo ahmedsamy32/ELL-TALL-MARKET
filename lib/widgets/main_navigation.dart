@@ -14,10 +14,9 @@ import 'package:ell_tall_market/providers/supabase_provider.dart';
 import 'package:ell_tall_market/providers/cart_provider.dart';
 import 'package:ell_tall_market/providers/notification_provider.dart';
 import 'package:ell_tall_market/providers/location_provider.dart';
-import 'package:ell_tall_market/providers/store_provider.dart';
-import 'package:ell_tall_market/providers/product_provider.dart';
-import 'package:ell_tall_market/providers/category_provider.dart';
 import 'package:ell_tall_market/services/google_maps_api_service.dart';
+import 'package:ell_tall_market/services/address_service.dart';
+import 'package:ell_tall_market/models/address_model.dart';
 import 'package:ell_tall_market/services/notification_service.dart';
 import 'package:ell_tall_market/utils/app_routes.dart';
 import 'package:ell_tall_market/utils/address_utils.dart';
@@ -143,9 +142,6 @@ class MainNavigationScreenState extends State<MainNavigationScreen> {
           _currentAddress = address;
           _isLoadingLocation = true; // GPS لسه شغال
         });
-
-        // جلب المتاجر فوراً من الموقع المحفوظ
-        _fetchNearbyStores(lat, lng);
       }
     } catch (e) {
       AppLogger.warning('فشل تحميل الموقع المحفوظ: $e');
@@ -253,7 +249,6 @@ class MainNavigationScreenState extends State<MainNavigationScreen> {
           // لا نحفظ placeholder — نبقي العنوان القديم أو null
           _isLoadingLocation = true; // نبقى في حالة تحميل للعنوان التفصيلي
         });
-        _fetchNearbyStores(lastPosition.latitude, lastPosition.longitude);
         // بدء reverse geocode في الخلفية للموقع المبدئي
         _resolveAddressInBackground(
           lastPosition.latitude,
@@ -302,24 +297,6 @@ class MainNavigationScreenState extends State<MainNavigationScreen> {
         latitude: accuratePosition.latitude,
         longitude: accuratePosition.longitude,
       );
-
-      // لو الموقع الدقيق مختلف عن المبدئي، نحدث المتاجر والعنوان
-      final movedSignificantly =
-          lastPosition == null ||
-          Geolocator.distanceBetween(
-                lastPosition.latitude,
-                lastPosition.longitude,
-                accuratePosition.latitude,
-                accuratePosition.longitude,
-              ) >
-              100; // أكثر من 100 متر فرق
-
-      if (movedSignificantly) {
-        _fetchNearbyStores(
-          accuratePosition.latitude,
-          accuratePosition.longitude,
-        );
-      }
 
       // resolve العنوان التفصيلي (بدون حجب الـ UI)
       _resolveAddressInBackground(
@@ -390,41 +367,6 @@ class MainNavigationScreenState extends State<MainNavigationScreen> {
     }
   }
 
-  // جلب المتاجر القريبة من الموقع المحدد ثم تحديث المنتجات والأقسام بنفس الزون
-  Future<void> _fetchNearbyStores(double latitude, double longitude) async {
-    try {
-      final storeProvider = context.read<StoreProvider>();
-      await storeProvider.fetchNearbyStores(
-        latitude: latitude,
-        longitude: longitude,
-        maxDistanceKm: 15,
-      );
-
-      if (!mounted) return;
-
-      final allowedStoreIds = storeProvider.nearbyStores
-          .map((s) => s.id)
-          .toList(growable: false);
-
-      AppLogger.info(
-        '🏪 تم تحديث المتاجر القريبة: ${storeProvider.nearbyStores.length} متجر',
-      );
-
-      // إعادة تحميل المنتجات والأقسام مقيدةً بالمتاجر الجديدة فقط
-      final productProvider = context.read<ProductProvider>();
-      final categoryProvider = context.read<CategoryProvider>();
-      await Future.wait([
-        productProvider.fetchProducts(
-          allowedStoreIds: allowedStoreIds,
-          marketplace: true,
-        ),
-        categoryProvider.applyAvailabilityScope(allowedStoreIds: allowedStoreIds),
-      ]);
-    } catch (e) {
-      AppLogger.error('❌ خطأ في جلب المتاجر القريبة', e);
-    }
-  }
-
   // عرض Bottom Sheet للإشعارات
   void _showNotificationsBottomSheet(BuildContext parentContext) {
     final colorScheme = Theme.of(parentContext).colorScheme;
@@ -451,6 +393,11 @@ class MainNavigationScreenState extends State<MainNavigationScreen> {
 
   // عرض Bottom Sheet لاختيار العنوان
   void _showAddressBottomSheet(BuildContext parentContext) {
+    final locationProvider = context.read<LocationProvider>();
+    final userId = context.read<SupabaseProvider>().currentUser?.id;
+    final savedAddresses = userId == null
+        ? Future.value(<AddressModel>[])
+        : AddressService.getSavedAddresses(userId);
     final colorScheme = Theme.of(parentContext).colorScheme;
 
     showModalBottomSheet(
@@ -464,122 +411,123 @@ class MainNavigationScreenState extends State<MainNavigationScreen> {
           borderRadius: const BorderRadius.vertical(top: Radius.circular(20)),
         ),
         child: SafeArea(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              // Handle bar
-              Container(
-                margin: const EdgeInsets.only(top: 12, bottom: 8),
-                width: 40,
-                height: 4,
-                decoration: BoxDecoration(
-                  color: Colors.grey[300],
-                  borderRadius: BorderRadius.circular(2),
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                // Handle bar
+                Container(
+                  margin: const EdgeInsets.only(top: 12, bottom: 8),
+                  width: 40,
+                  height: 4,
+                  decoration: BoxDecoration(
+                    color: Colors.grey[300],
+                    borderRadius: BorderRadius.circular(2),
+                  ),
                 ),
-              ),
-              // Header
-              Padding(
-                padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
-                child: Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                  children: [
-                    Text(
-                      'العناوين المحفوظة',
-                      style: TextStyle(
-                        fontSize: 20,
-                        fontWeight: FontWeight.bold,
-                        color: colorScheme.onSurface,
+                // Header
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
+                  child: Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      Text(
+                        'العناوين المحفوظة',
+                        style: TextStyle(
+                          fontSize: 20,
+                          fontWeight: FontWeight.bold,
+                          color: colorScheme.onSurface,
+                        ),
                       ),
-                    ),
-                    IconButton(
-                      icon: Icon(Icons.close, color: colorScheme.onSurface),
-                      onPressed: () => Navigator.pop(parentContext),
-                    ),
-                  ],
+                      IconButton(
+                        icon: Icon(Icons.close, color: colorScheme.onSurface),
+                        onPressed: () => Navigator.pop(parentContext),
+                      ),
+                    ],
+                  ),
                 ),
-              ),
-              const Divider(height: 1),
-              // عناوين التوصيل
-              Padding(
-                padding: const EdgeInsets.all(16),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    Text(
-                      'عناوين التوصيل',
-                      style: TextStyle(
-                        fontSize: 16,
-                        fontWeight: FontWeight.bold,
-                        color: colorScheme.onSurface,
+                const Divider(height: 1),
+                // عناوين التوصيل
+                Padding(
+                  padding: const EdgeInsets.all(16),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Text(
+                        'عناوين التوصيل',
+                        style: TextStyle(
+                          fontSize: 16,
+                          fontWeight: FontWeight.bold,
+                          color: colorScheme.onSurface,
+                        ),
                       ),
-                    ),
-                    const SizedBox(height: 12),
-                    // العنوان المحفوظ (مثال)
-                    Consumer<SupabaseProvider>(
-                      builder: (context, authProvider, _) {
-                        // إذا كان هناك عنوان حالي من GPS
-                        if (_currentAddress != null) {
-                          return _buildAddressCard(
-                            context,
-                            title: 'الموقع الحالي',
-                            address: _currentAddress!,
-                            icon: Icons.my_location,
-                            onTap: () {
-                              Navigator.pop(parentContext);
-                            },
+                      const SizedBox(height: 12),
+                      FutureBuilder<List<AddressModel>>(
+                        future: savedAddresses,
+                        builder: (context, snapshot) {
+                          if (snapshot.hasError) {
+                            return const Text('تعذر تحميل العناوين المحفوظة');
+                          }
+                          if (!snapshot.hasData) {
+                            return const LinearProgressIndicator();
+                          }
+                          return Column(
+                            children: [
+                              for (final address in snapshot.data!)
+                                _buildAddressCard(
+                                  context,
+                                  title: address.label,
+                                  address: address.address.isEmpty
+                                      ? address.city
+                                      : address.address,
+                                  icon: Icons.home_outlined,
+                                  onTap: () {
+                                    locationProvider.selectDeliveryAddress(
+                                      address,
+                                    );
+                                    Navigator.pop(parentContext);
+                                  },
+                                ),
+                            ],
                           );
-                        }
-
-                        // عناوين محفوظة (يمكن تحميلها من قاعدة البيانات)
-                        return _buildAddressCard(
-                          context,
-                          title: 'شقة',
-                          address:
-                              'The C House, Masaken Al Astad Street, 2\nجامعه الزقازيق',
-                          icon: Icons.home,
-                          onTap: () {
-                            Navigator.pop(parentContext);
-                            // يمكن حفظ العنوان المختار
-                          },
-                        );
-                      },
-                    ),
-                    const SizedBox(height: 12),
-                    // التوصيل إلى عنوان آخر
-                    _buildAddressOption(
-                      context,
-                      title: 'التوصيل إلى عنوان آخر',
-                      subtitle: 'تم إيقاف اختيار الموقع من الخريطة مؤقتاً',
-                      icon: Icons.add_location_alt,
-                      onTap: () {
-                        Navigator.pop(parentContext);
-                        ScaffoldMessenger.of(parentContext).showSnackBar(
-                          const SnackBar(
-                            content: Text(
-                              'تم إيقاف اختيار الموقع من الخريطة مؤقتاً',
-                            ),
-                            behavior: SnackBarBehavior.floating,
-                          ),
-                        );
-                      },
-                    ),
-                    const SizedBox(height: 12),
-                    // التوصيل إلى الموقع الحالي
-                    _buildAddressOption(
-                      context,
-                      title: 'التوصيل إلى الموقع الحالي',
-                      subtitle: 'السماح لتطبيق طلبات بتحديد الموقع',
-                      icon: Icons.gps_fixed,
-                      onTap: () {
-                        Navigator.pop(parentContext);
-                        _getCurrentLocation();
-                      },
-                    ),
-                    const SizedBox(height: 16),
-                  ],
+                        },
+                      ),
+                      const SizedBox(height: 12),
+                      // التوصيل إلى عنوان آخر
+                      _buildAddressOption(
+                        context,
+                        title: 'إدارة العناوين',
+                        subtitle: 'أضف عنوان توصيل أو عدّل عنوانًا محفوظًا',
+                        icon: Icons.add_location_alt,
+                        onTap: () {
+                          Navigator.pop(parentContext);
+                          Navigator.pushNamed(
+                            parentContext,
+                            userId == null
+                                ? AppRoutes.login
+                                : AppRoutes.addresses,
+                          );
+                        },
+                      ),
+                      const SizedBox(height: 12),
+                      // التوصيل إلى الموقع الحالي
+                      _buildAddressOption(
+                        context,
+                        title: 'التوصيل إلى الموقع الحالي',
+                        subtitle: 'استخدم موقع جهازك لتحديد المتاجر القريبة',
+                        icon: Icons.gps_fixed,
+                        onTap: () {
+                          Navigator.pop(parentContext);
+                          locationProvider.selectDeliveryAddress(null);
+                          _getCurrentLocation();
+                        },
+                      ),
+                      const SizedBox(height: 16),
+                    ],
+                  ),
                 ),
-              ),
-            ],
+              ],
+            ),
           ),
         ),
       ),
@@ -807,20 +755,18 @@ class MainNavigationScreenState extends State<MainNavigationScreen> {
       elevation: 0,
       backgroundColor: colorScheme.primary,
       foregroundColor: colorScheme.onPrimary,
-      title: Consumer<SupabaseProvider>(
-        builder: (context, authProvider, child) {
-          final user = authProvider.currentUserProfile;
-
-          // تحديد العنوان المراد عرضه
-          String deliveryAddress;
-          if (_isLoadingLocation) {
+      title: Consumer<LocationProvider>(
+        builder: (context, locationProvider, child) {
+          final savedAddress = locationProvider.deliveryAddress;
+          final String deliveryAddress;
+          if (savedAddress != null) {
+            deliveryAddress = savedAddress.address.isEmpty
+                ? savedAddress.city
+                : savedAddress.address;
+          } else if (_isLoadingLocation) {
             deliveryAddress = 'جاري تحديد موقعك...';
-          } else if (_currentAddress != null) {
-            deliveryAddress = _currentAddress!;
-          } else if (user != null) {
-            deliveryAddress = 'اختر عنوان التوصيل';
           } else {
-            deliveryAddress = 'التل الكبير، الإسماعيلية';
+            deliveryAddress = _currentAddress ?? 'اختر عنوان التوصيل';
           }
 
           return InkWell(

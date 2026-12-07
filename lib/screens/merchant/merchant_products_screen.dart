@@ -9,9 +9,10 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
 class MerchantProductsScreen extends StatefulWidget {
-  const MerchantProductsScreen({super.key, this.scope});
+  const MerchantProductsScreen({super.key, this.scope, this.storeId});
 
   final MerchantStoreScope? scope;
+  final String? storeId;
 
   @override
   State<MerchantProductsScreen> createState() => _MerchantProductsScreenState();
@@ -68,7 +69,7 @@ class _MerchantProductsScreenState extends State<MerchantProductsScreen> {
     });
     try {
       final scope = resolveStore
-          ? widget.scope ?? await MerchantStoreScope.resolve()
+          ? widget.scope ?? await MerchantStoreScope.resolve(storeId: widget.storeId)
           : _scope;
       if (!mounted || request != _request || scope?.isCurrent != true) return;
       setState(() => _scope = scope);

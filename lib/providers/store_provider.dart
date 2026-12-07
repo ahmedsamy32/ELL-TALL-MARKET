@@ -2,8 +2,9 @@ import 'dart:async';
 // Removed dart:io for Web compatibility
 import 'package:flutter/material.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
-import 'package:geolocator/geolocator.dart';
 import 'package:ell_tall_market/models/store_model.dart';
+import 'package:ell_tall_market/providers/location_provider.dart';
+import 'package:ell_tall_market/utils/address_utils.dart';
 import 'package:ell_tall_market/core/logger.dart';
 import 'package:web_socket_channel/web_socket_channel.dart';
 
@@ -32,6 +33,7 @@ class StoreProvider with ChangeNotifier {
   /// عند تفعيل هذا الوضع، تعتمد القوائم على المتاجر القريبة فقط.
   /// هذا يمنع ظهور "كل المتاجر" ثم اختفائها بعد تطبيق الموقع.
   bool _nearbyModeEnabled = false;
+  int _nearbyRequest = 0;
 
   bool _isLoading = false;
   String? _error;
@@ -132,7 +134,9 @@ class StoreProvider with ChangeNotifier {
 
       final response = await _supabase
           .from('stores')
-          .select('*, merchants(current_tier_id, package_expiry_date, remaining_orders)')
+          .select(
+            '*, merchants(current_tier_id, package_expiry_date, remaining_orders)',
+          )
           .eq('is_active', true)
           .order('created_at', ascending: false);
 
@@ -169,423 +173,151 @@ class StoreProvider with ChangeNotifier {
     }
   }
 
-  /// جلب المتاجر القريبة من موقع العميل باستخدام PostGIS
-  /// يُستخدم في الصفحة الرئيسية والمتاجر المميزة
+  /// جلب المتاجر في نطاق التوصيل الفعلي للعميل.
   Future<void> fetchNearbyStores({
     required double latitude,
     required double longitude,
-    double maxDistanceKm = 15,
+    double maxDistanceKm = StoreModel.defaultDeliverySearchRadiusKm,
     String? categoryFilter,
-  }) async {
-    // تفعيل وضع المتاجر القريبة حتى لو كانت النتيجة فارغة.
-    _nearbyModeEnabled = true;
-    _setLoading(true);
-    _setError(null);
+  }) => _loadStoresForLocation(
+    latitude: latitude,
+    longitude: longitude,
+    maxDistanceKm: maxDistanceKm,
+    categoryFilter: categoryFilter,
+  );
 
-    try {
-      AppLogger.info(
-        "جلب المتاجر القريبة من الموقع ($latitude, $longitude)...",
-      );
-
-      final response = await _supabase.rpc(
-        'get_nearby_stores',
-        params: {
-          'customer_lat': latitude,
-          'customer_lng': longitude,
-          'max_distance_km': maxDistanceKm,
-          'category_filter': categoryFilter,
-        },
-      );
-
-      final List<Map<String, dynamic>> nearbyData =
-          List<Map<String, dynamic>>.from(response ?? []);
-
-      if (nearbyData.isEmpty) {
-        AppLogger.info('ℹ️ لم ترجع الدالة متاجر عبر PostGIS، جلب المتاجر النشطة واحتساب المسافة محلياً...');
-        try {
-          final allStoresResponse = await _supabase
-              .from('stores')
-              .select('*, merchants(current_tier_id, package_expiry_date, remaining_orders)')
-              .eq('is_active', true)
-              .order('created_at', ascending: false);
-
-          final allStores = (allStoresResponse as List).map((row) {
-            final storeMap = Map<String, dynamic>.from(row);
-            final store = StoreModel.fromSupabaseMap(storeMap);
-            final isSubscribed = _isMerchantSubscribed(storeMap);
-            return isSubscribed ? store : store.copyWith(isOpen: false);
-          }).toList();
-
-          final fallbackNearby = <StoreModel>[];
-          for (final store in allStores) {
-            if (categoryFilter != null &&
-                categoryFilter.trim().isNotEmpty &&
-                store.category != categoryFilter.trim()) {
-              continue;
-            }
-
-            // المرحلة 1: لا نضيف إلا المتاجر التي تملك إحداثيات GPS حقيقية فقط
-            if (store.latitude != null && store.longitude != null) {
-              final distanceMeters = Geolocator.distanceBetween(
-                latitude,
-                longitude,
-                store.latitude!,
-                store.longitude!,
-              );
-              final distanceKm = distanceMeters / 1000;
-              final maxRadius = store.deliveryRadiusKm > 0
-                  ? store.deliveryRadiusKm
-                  : (maxDistanceKm > 0 ? maxDistanceKm : 15.0);
-
-              // التحقق الصارم من النطاق الحقيقي بدون زيادة عشوائية (ضمن نطاق التوصيل الفعلي)
-              if (distanceKm <= maxRadius) {
-                fallbackNearby.add(store);
-              }
-            }
-          }
-
-          // لا نعرض كل المتاجر أبداً إذا كانت النتيجة فارغة (تظل فارغة لتنبيه العميل بعدم وجود تغطية)
-          final filteredFallback = _filterStoresWithAddress(fallbackNearby);
-
-          if (filteredFallback.isNotEmpty) {
-            _nearbyStores = filteredFallback;
-            _stores = List.from(_nearbyStores);
-            _featuredStores = List.from(_nearbyStores);
-            _filteredStores = List.from(_nearbyStores);
-            _updateStoresByCategory();
-            AppLogger.info('✅ تم استرجاع ${_nearbyStores.length} متجر متاح عبر الفحص المحلي');
-            notifyListeners();
-            return;
-          }
-        } catch (e) {
-          AppLogger.warning('فشل الفحص المحلي للمتاجر النشطة: $e');
-        }
-
-        _nearbyStores = [];
-        _featuredStores = [];
-        _filteredStores = [];
-        _stores = [];
-        _updateStoresByCategory();
-        AppLogger.info('لا توجد متاجر قريبة ضمن النطاق');
-        notifyListeners();
-        return;
-      }
-
-      // جلب بيانات المتاجر الكاملة من جدول stores حتى نحصل على cover_url والعنوان
-      // (RPC get_nearby_stores لا يُرجع هذه الحقول).
-      final nearbyIds = nearbyData
-          .map((row) => (row['id'] ?? row['store_id'])?.toString())
-          .whereType<String>()
-          .where((id) => id.isNotEmpty)
-          .toList();
-
-      final fullRows = await _supabase
-          .from('stores')
-          .select('*, merchants(current_tier_id, package_expiry_date, remaining_orders)')
-          .inFilter('id', nearbyIds);
-
-      final fullById = <String, StoreModel>{
-        for (final row in (fullRows as List))
-          if ((row as Map)['id'] != null)
-            (row['id'].toString()): () {
-              final storeMap = Map<String, dynamic>.from(row);
-              final store = StoreModel.fromSupabaseMap(storeMap);
-              final isSubscribed = _isMerchantSubscribed(storeMap);
-              return isSubscribed ? store : store.copyWith(isOpen: false);
-            }(),
-      };
-
-      // دمج بيانات RPC (المسافة/الوقت المتوقع/… إلخ) مع بيانات المتجر الكاملة.
-      final mergedStores = nearbyData.map((data) {
-        final id = (data['id'] ?? data['store_id'])?.toString() ?? '';
-        final base = fullById[id];
-
-        if (base == null) {
-          // احتياطي: لو لم نستطع جلب صف المتجر من الجدول لأي سبب.
-          return StoreModel(
-            id: id,
-            merchantId: '',
-            name: data['name'] as String? ?? '',
-            description: data['description'] as String?,
-            imageUrl: data['image_url'] as String?,
-            coverUrl: data['cover_url'] as String?,
-            address: (data['address'] as String?)?.trim() ?? '',
-            phone: null,
-            isOpen: data['is_open'] as bool? ?? true,
-            isActive: true,
-            rating: (data['rating'] as num?)?.toDouble() ?? 0.0,
-            deliveryFee: (data['delivery_fee'] as num?)?.toDouble() ?? 0.0,
-            minOrder: (data['min_order_amount'] as num?)?.toDouble() ?? 0.0,
-            deliveryTime: data['estimated_delivery_time'] as int? ?? 30,
-            latitude: (data['latitude'] as num?)?.toDouble(),
-            longitude: (data['longitude'] as num?)?.toDouble(),
-            createdAt: DateTime.now(),
-            deliveryMode: 'store',
-            deliveryRadiusKm:
-                (data['delivery_radius_km'] as num?)?.toDouble() ?? 7.0,
-          );
-        }
-
-        return base.copyWith(
-          // RPC fields (prefer these over base when provided)
-          isOpen: data['is_open'] as bool?,
-          rating: (data['rating'] as num?)?.toDouble(),
-          deliveryFee: (data['delivery_fee'] as num?)?.toDouble(),
-          minOrder: (data['min_order_amount'] as num?)?.toDouble(),
-          deliveryTime: data['estimated_delivery_time'] as int?,
-          latitude: (data['latitude'] as num?)?.toDouble(),
-          longitude: (data['longitude'] as num?)?.toDouble(),
-          // Image URL from RPC might be fresher depending on function
-          imageUrl: data['image_url'] as String?,
-        );
-      }).toList();
-
-      // لا نعرض متاجر بدون عنوان.
-      _nearbyStores = _filterStoresWithAddress(mergedStores);
-
-      if (_nearbyStores.isEmpty) {
-        _featuredStores = [];
-        _filteredStores = [];
-        _stores = [];
-        _updateStoresByCategory();
-        AppLogger.info('⚠️ تم استبعاد كل المتاجر القريبة لعدم وجود عنوان');
-        notifyListeners();
-        return;
-      }
-
-      // لتجنب التعارض بين مصادر البيانات في الشاشات، نجعل _stores تعكس نطاق المتاجر القريبة.
-      _stores = List.from(_nearbyStores);
-      _updateStoresByCategory();
-
-      // تحديث المتاجر المميزة والمفلترة لتكون المتاجر القريبة فقط
-      _featuredStores = List.from(_nearbyStores);
-      _filteredStores = List.from(_nearbyStores);
-
-      AppLogger.info("تم جلب ${_nearbyStores.length} متجر قريب");
-      notifyListeners();
-    } catch (e, stack) {
-      AppLogger.error("خطأ في جلب المتاجر القريبة", e, stack);
-      // في حالة الخطأ لا نعرض كل المتاجر (لمنع ظهورها ثم اختفائها عند تطبيق الموقع)
-      _nearbyStores = [];
-      _featuredStores = [];
-      _filteredStores = [];
-      _setError('تعذر تحميل المتاجر القريبة حالياً');
-      notifyListeners();
-    } finally {
-      _setLoading(false);
-    }
+  /// عند غياب إحداثيات العنوان تكون النتيجة قائمة استكشاف حسب المدينة.
+  Future<void> fetchStoresForDeliveryLocation(LocationProvider location) {
+    final address = location.deliveryAddress;
+    return _loadStoresForLocation(
+      city: address?.city,
+      governorate: address?.governorate,
+      latitude: location.deliveryLatitude,
+      longitude: location.deliveryLongitude,
+      maxDistanceKm: StoreModel.defaultDeliverySearchRadiusKm,
+    );
   }
 
-  /// جلب المتاجر حسب المدينة (بدون GPS)
-  /// يُستخدم عند الاعتماد على العنوان المختار من العميل.
-  Future<void> fetchStoresByCity({
-    required String city,
+  Future<void> _loadStoresForLocation({
+    String? city,
     String? governorate,
-    String? categoryFilter,
-  }) async {
-    final cityValue = city.trim();
-    final governorateValue = (governorate ?? '').trim();
-
-    if (cityValue.isEmpty) {
-      _nearbyModeEnabled = true;
-      _nearbyStores = [];
-      _featuredStores = [];
-      _filteredStores = [];
-      _stores = [];
-      _updateStoresByCategory();
-      notifyListeners();
-      return;
-    }
-
-    _nearbyModeEnabled = true;
-    _setLoading(true);
-    _setError(null);
-
-    try {
-      AppLogger.info(
-        '🏙️ جلب المتاجر حسب المدينة: $cityValue${governorateValue.isNotEmpty ? ' - $governorateValue' : ''}',
-      );
-
-      var query = _supabase
-          .from('stores')
-          .select(
-            'id, merchant_id, name, description, phone, governorate, city, area, street, landmark, address, '
-            'latitude, longitude, delivery_time, is_open, delivery_fee, min_order, delivery_mode, delivery_radius_km, '
-            'rating, review_count, category, opening_hours, image_url, cover_url, is_active, created_at, updated_at, '
-            'merchants(current_tier_id, package_expiry_date, remaining_orders)',
-          )
-          .eq('is_active', true)
-          .eq('city', cityValue);
-
-      if (governorateValue.isNotEmpty) {
-        query = query.eq('governorate', governorateValue);
-      }
-
-      if (categoryFilter != null && categoryFilter.trim().isNotEmpty) {
-        query = query.eq('category', categoryFilter.trim());
-      }
-
-      final rows = await query;
-
-      final scopedStores = (rows as List).map((row) {
-        final storeMap = Map<String, dynamic>.from(row);
-        final store = StoreModel.fromSupabaseMap(storeMap);
-        final isSubscribed = _isMerchantSubscribed(storeMap);
-        return isSubscribed ? store : store.copyWith(isOpen: false);
-      }).toList();
-
-      _nearbyStores = _filterStoresWithAddress(scopedStores);
-      _stores = List.from(_nearbyStores);
-      _featuredStores = List.from(_nearbyStores);
-      _filteredStores = List.from(_nearbyStores);
-      _updateStoresByCategory();
-
-      AppLogger.info('✅ تم جلب ${_nearbyStores.length} متجر ضمن نفس المدينة');
-      notifyListeners();
-    } catch (e) {
-      AppLogger.error('❌ خطأ في جلب المتاجر حسب المدينة', e);
-      _nearbyStores = [];
-      _featuredStores = [];
-      _filteredStores = [];
-      _stores = [];
-      _updateStoresByCategory();
-      _setError('تعذر تحميل المتاجر حسب المدينة حالياً');
-      notifyListeners();
-    } finally {
-      _setLoading(false);
-    }
-  }
-
-  /// جلب المتاجر بناءً على عنوان العميل المسجل (المدينة + المنطقة + الإحداثيات إن وجدت)
-  /// للمرحلة 2 (بعد تسجيل العميل لعنوانه أو اختياره لعنوان محفوظ)
-  Future<void> fetchStoresByAddress({
-    required String city,
-    String? governorate,
-    String? area,
     double? latitude,
     double? longitude,
-    double maxDistanceKm = 15,
+    required double maxDistanceKm,
     String? categoryFilter,
   }) async {
-    final cityValue = city.trim();
-    final governorateValue = (governorate ?? '').trim();
-    final areaValue = (area ?? '').trim();
+    final request = ++_nearbyRequest;
+    _nearbyModeEnabled = true;
+    _setLoading(true);
+    _setError(null);
 
-    if (cityValue.isEmpty && latitude == null) {
-      _nearbyModeEnabled = true;
-      _nearbyStores = [];
-      _featuredStores = [];
-      _filteredStores = [];
-      _stores = [];
-      _updateStoresByCategory();
-      notifyListeners();
-      return;
-    }
+    try {
+      final hasCoordinates = latitude != null && longitude != null;
+      final normalizedCity = AddressUtils.normalizeDeliveryArea(city);
+      final normalizedGovernorate = AddressUtils.normalizeDeliveryArea(
+        governorate,
+      );
+      final maxRadius = maxDistanceKm > 0
+          ? maxDistanceKm
+          : StoreModel.defaultDeliverySearchRadiusKm;
+      final category = categoryFilter?.trim();
+      final scopedCategory = category == null || category.isEmpty
+          ? null
+          : category;
 
-    // إذا كانت الإحداثيات متوفرة في العنوان المسجل، ندمج بين فحص المدينة وحساب المسافة بدقة
-    if (latitude != null && longitude != null) {
-      _nearbyModeEnabled = true;
-      _setLoading(true);
-      _setError(null);
+      if (!hasCoordinates && normalizedCity.isEmpty) {
+        _replaceNearbyStores([]);
+        return;
+      }
 
-      try {
-        AppLogger.info(
-          '📍 جلب متاجر العنوان المسجل ($cityValue - $governorateValue) عند ($latitude, $longitude)...',
-        );
+      final rows = await _readStoresForLocation(
+        category: scopedCategory,
+        latitude: latitude,
+        maxRadius: maxRadius,
+      );
+      if (request != _nearbyRequest) return;
 
-        final allStoresResponse = await _supabase
-            .from('stores')
-            .select('*, merchants(current_tier_id, package_expiry_date, remaining_orders)')
-            .eq('is_active', true)
-            .order('created_at', ascending: false);
+      final matches = <({StoreModel store, double? distance})>[];
+      for (final row in rows) {
+        final store = StoreModel.fromSupabaseMap(row);
+        if (!_hasDisplayableAddress(store)) continue;
 
-        final allStores = (allStoresResponse as List).map((row) {
-          final storeMap = Map<String, dynamic>.from(row);
-          final store = StoreModel.fromSupabaseMap(storeMap);
-          final isSubscribed = _isMerchantSubscribed(storeMap);
-          return isSubscribed ? store : store.copyWith(isOpen: false);
-        }).toList();
-
-        final matchedStores = <StoreModel>[];
-        for (final store in allStores) {
-          if (categoryFilter != null &&
-              categoryFilter.trim().isNotEmpty &&
-              store.category != categoryFilter.trim()) {
-            continue;
-          }
-
-          bool isMatch = false;
-
-          // 1. فحص المسافة الجغرافية لنطاق توصيل المتجر
-          if (store.latitude != null && store.longitude != null) {
-            final distanceMeters = Geolocator.distanceBetween(
-              latitude,
-              longitude,
-              store.latitude!,
-              store.longitude!,
-            );
-            final distanceKm = distanceMeters / 1000;
-            final maxRadius = store.deliveryRadiusKm > 0
-                ? store.deliveryRadiusKm
-                : (maxDistanceKm > 0 ? maxDistanceKm : 15.0);
-
-            if (distanceKm <= maxRadius) {
-              isMatch = true;
-            }
-          }
-
-          // 2. فحص تطابق المدينة بالضبط (exact match فقط لمنع المطابقة الخاطئة عبر المسافات)
-          // ملاحظة: يُستخدم هذا المسار الاحتياطي فقط إذا لم يكن المتجر يمتلك إحداثيات GPS
-          if (!isMatch && cityValue.isNotEmpty && store.city != null) {
-            final storeCity = store.city!.trim();
-            if (storeCity.isNotEmpty &&
-                storeCity.toLowerCase() == cityValue.toLowerCase()) {
-              // فحص المحافظة أيضاً للتأكد من عدم التداخل بين مدن متشابهة الاسم
-              final govMatch = governorateValue.isEmpty ||
-                  store.governorate == null ||
-                  store.governorate!.trim().toLowerCase() ==
-                      governorateValue.toLowerCase();
-              if (govMatch) {
-                isMatch = true;
-              }
-            }
-          }
-
-          if (!isMatch && areaValue.isNotEmpty && store.area != null) {
-            final storeArea = store.area!.trim();
-            if (storeArea.isNotEmpty &&
-                storeArea.toLowerCase() == areaValue.toLowerCase()) {
-              isMatch = true;
-            }
-          }
-
-          if (isMatch) {
-            matchedStores.add(store);
-          }
+        if ((normalizedCity.isNotEmpty &&
+                AddressUtils.normalizeDeliveryArea(store.city) !=
+                    normalizedCity) ||
+            (normalizedGovernorate.isNotEmpty &&
+                AddressUtils.normalizeDeliveryArea(store.governorate) !=
+                    normalizedGovernorate)) {
+          continue;
         }
 
-        _nearbyStores = _filterStoresWithAddress(matchedStores);
-        _stores = List.from(_nearbyStores);
-        _featuredStores = List.from(_nearbyStores);
-        _filteredStores = List.from(_nearbyStores);
-        _updateStoresByCategory();
+        double? distance;
+        if (latitude != null && longitude != null) {
+          distance = store.deliveryDistanceKmTo(
+            customerLatitude: latitude,
+            customerLongitude: longitude,
+            maxDistanceKm: maxRadius,
+          );
+          if (distance == null) continue;
+        }
 
-        AppLogger.info('✅ تم العثور على ${_nearbyStores.length} متجر يغطي عنوان العميل');
-        notifyListeners();
-        return;
-      } catch (e) {
-        AppLogger.error('❌ خطأ في جلب متاجر العنوان المسجل', e);
-      } finally {
-        _setLoading(false);
+        matches.add((store: store, distance: distance));
       }
+
+      matches.sort((a, b) {
+        if (a.distance != null && b.distance != null) {
+          final distanceOrder = a.distance!.compareTo(b.distance!);
+          if (distanceOrder != 0) return distanceOrder;
+        }
+        final dateOrder = b.store.createdAt.compareTo(a.store.createdAt);
+        return dateOrder == 0 ? a.store.id.compareTo(b.store.id) : dateOrder;
+      });
+      _replaceNearbyStores(matches.map((match) => match.store).toList());
+    } catch (error, stackTrace) {
+      if (request != _nearbyRequest) return;
+      AppLogger.error(
+        'تعذر تحميل المتاجر التي تغطي موقع العميل',
+        error,
+        stackTrace,
+      );
+      _replaceNearbyStores([]);
+      _setError('تعذر تحميل المتاجر القريبة حالياً');
+    } finally {
+      if (request == _nearbyRequest) _setLoading(false);
+    }
+  }
+
+  Future<List<Map<String, dynamic>>> _readStoresForLocation({
+    required String? category,
+    required double? latitude,
+    required double maxRadius,
+  }) async {
+    var query = _supabase.from('stores').select().eq('is_active', true);
+    if (category != null) query = query.eq('category', category);
+    if (latitude != null) {
+      // Use a latitude band for the query and exact distance after loading.
+      final latitudeDelta = maxRadius / 100;
+      query = query
+          .gte('latitude', latitude - latitudeDelta)
+          .lte('latitude', latitude + latitudeDelta);
     }
 
-    // إذا لم تكن هناك إحداثيات، نعتمد على استعلام المدينة مباشرة
-    await fetchStoresByCity(
-      city: cityValue,
-      governorate: governorateValue.isNotEmpty ? governorateValue : null,
-      categoryFilter: categoryFilter,
-    );
+    final stores = <Map<String, dynamic>>[];
+    const pageSize = 500;
+    for (var offset = 0; ; offset += pageSize) {
+      final rows = await query.order('id').range(offset, offset + pageSize - 1);
+      stores.addAll(rows);
+      if (rows.length < pageSize) return stores;
+    }
+  }
+
+  void _replaceNearbyStores(List<StoreModel> stores) {
+    _nearbyStores = stores;
+    _stores = List.from(stores);
+    _featuredStores = List.from(stores);
+    _filteredStores = List.from(stores);
+    _updateStoresByCategory();
+    notifyListeners();
   }
 
   /// تحديث المتاجر المميزة بناءً على موقع العميل
@@ -741,15 +473,15 @@ class StoreProvider with ChangeNotifier {
       // في وضع الزون الجغرافي: نحدّث بيانات المتاجر الموجودة فقط بدون استبدال القائمة
       // هذا يضمن تحديث حالة is_open وبيانات أخرى دون التأثير على فلترة الموقع
       bool anyChange = false;
-      final updatedById = <String, StoreModel>{
-        for (final s in stores) s.id: s,
-      };
+      final updatedById = <String, StoreModel>{for (final s in stores) s.id: s};
       for (int i = 0; i < _nearbyStores.length; i++) {
         final updated = updatedById[_nearbyStores[i].id];
         if (updated != null) {
           // نحتفظ فقط بالحقول التي تتغير في الوقت الفعلي
           final merged = _nearbyStores[i].copyWith(
             isOpen: updated.isOpen,
+            fulfillmentType: updated.fulfillmentType,
+            isAcceptingOrders: updated.isAcceptingOrders,
             isActive: updated.isActive,
             rating: updated.rating,
             reviewCount: updated.reviewCount,
@@ -757,7 +489,9 @@ class StoreProvider with ChangeNotifier {
             deliveryTime: updated.deliveryTime,
           );
           if (merged.isOpen != _nearbyStores[i].isOpen ||
-              merged.isActive != _nearbyStores[i].isActive) {
+              merged.isActive != _nearbyStores[i].isActive ||
+              merged.fulfillmentType != _nearbyStores[i].fulfillmentType ||
+              merged.isAcceptingOrders != _nearbyStores[i].isAcceptingOrders) {
             _nearbyStores[i] = merged;
             anyChange = true;
           }
@@ -842,7 +576,9 @@ class StoreProvider with ChangeNotifier {
 
     // Fallbacks for known UUIDs
     if (categoryId == '27fb2938-4949-4720-bbe1-56816279db0a') return 'صيدلية';
-    if (categoryId == '822c0cf0-3f31-4b8b-97a6-64e50bd72cd6') return 'ملابس وأزياء';
+    if (categoryId == '822c0cf0-3f31-4b8b-97a6-64e50bd72cd6') {
+      return 'ملابس وأزياء';
+    }
 
     // Check internal mapping first for performance
     if (_categoryMapping.containsKey(categoryId)) {
@@ -919,7 +655,9 @@ class StoreProvider with ChangeNotifier {
         _filteredStores.sort((a, b) => a.deliveryFee.compareTo(b.deliveryFee));
         break;
       case 'الأسرع توصيل':
-        _filteredStores.sort((a, b) => a.deliveryTime.compareTo(b.deliveryTime));
+        _filteredStores.sort(
+          (a, b) => a.deliveryTime.compareTo(b.deliveryTime),
+        );
         break;
       default:
         _filteredStores.sort((a, b) => b.createdAt.compareTo(a.createdAt));
@@ -955,6 +693,8 @@ class StoreProvider with ChangeNotifier {
 
   /// Clear data
   void clear() {
+    _nearbyRequest++;
+    _isLoading = false;
     // منع ظهور "كل المتاجر" عبر البث الفوري بعد مسح البيانات.
     _nearbyModeEnabled = true;
     _stores = [];

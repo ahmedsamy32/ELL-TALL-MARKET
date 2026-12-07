@@ -1,4 +1,3 @@
-import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
@@ -117,62 +116,19 @@ class _CategoryScreenState extends State<CategoryScreen> {
 
     if (!mounted) return;
 
-    bool loadedStores = false;
-    final authUser = Supabase.instance.client.auth.currentUser;
-    if (authUser != null) {
-      try {
-        final addressRes = await Supabase.instance.client
-            .from('addresses')
-            .select()
-            .eq('client_id', authUser.id)
-            .order('is_default', ascending: false)
-            .order('created_at', ascending: false)
-            .limit(1);
-
-        if (addressRes.isNotEmpty) {
-          final defaultAddress = Map<String, dynamic>.from(addressRes.first);
-          final city = (defaultAddress['city'] as String? ?? '').trim();
-          final governorate = (defaultAddress['governorate'] as String? ?? '')
-              .trim();
-          final area = (defaultAddress['area'] as String? ?? '').trim();
-          final lat = (defaultAddress['latitude'] as num?)?.toDouble();
-          final lng = (defaultAddress['longitude'] as num?)?.toDouble();
-
-          if (city.isNotEmpty || (lat != null && lng != null)) {
-            await storeProvider.fetchStoresByAddress(
-              city: city,
-              governorate: governorate.isNotEmpty ? governorate : null,
-              area: area.isNotEmpty ? area : null,
-              latitude: lat,
-              longitude: lng,
-              maxDistanceKm: 15,
-            );
-            loadedStores = true;
-          }
-        }
-      } catch (_) {}
+    await locationProvider.resolveDefaultDeliveryAddress();
+    if (!mounted) return;
+    if (locationProvider.deliveryAddress == null &&
+        !locationProvider.hasLocation) {
+      await locationProvider.getCurrentLocation();
     }
+    if (!mounted) return;
 
-    if (!loadedStores) {
-      final got = await locationProvider.getCurrentLocation();
-      if (!mounted) return;
-
-      if (!got || !locationProvider.hasLocation) {
-        await categoryProvider.applyAvailabilityScope(
-          allowedStoreIds: const [],
-        );
-        return;
-      }
-
-      await storeProvider.fetchNearbyStores(
-        latitude: locationProvider.latitude!,
-        longitude: locationProvider.longitude!,
-        maxDistanceKm: 15,
-      );
-    }
-
+    await storeProvider.fetchStoresForDeliveryLocation(locationProvider);
+    if (!mounted) return;
     final allowedStoreIds = storeProvider.nearbyStores
-        .map((s) => s.id)
+        .where((store) => store.canAcceptOrders)
+        .map((store) => store.id)
         .toList(growable: false);
 
     await categoryProvider.applyAvailabilityScope(
@@ -203,7 +159,8 @@ class _CategoryScreenState extends State<CategoryScreen> {
     );
     final storeProvider = Provider.of<StoreProvider>(context, listen: false);
     final allowedStoreIds = storeProvider.nearbyStores
-        .map((s) => s.id)
+        .where((store) => store.canAcceptOrders)
+        .map((store) => store.id)
         .toList(growable: false);
 
     if (_selectedCategory != null) {
@@ -242,7 +199,8 @@ class _CategoryScreenState extends State<CategoryScreen> {
     );
     final storeProvider = Provider.of<StoreProvider>(context, listen: false);
     final allowedStoreIds = storeProvider.nearbyStores
-        .map((s) => s.id)
+        .where((store) => store.canAcceptOrders)
+        .map((store) => store.id)
         .toList(growable: false);
     productProvider.filterByCategory(
       category.id,
@@ -530,7 +488,7 @@ class _CategoryScreenState extends State<CategoryScreen> {
     final categories = provider.availableCategories;
 
     if (provider.availabilityScopeActive && categories.isEmpty) {
-      if (!locationProvider.hasLocation) {
+      if (!locationProvider.hasDeliveryLocation) {
         final isDeniedForever = LocationUiText.isDeniedForever(
           locationProvider,
         );

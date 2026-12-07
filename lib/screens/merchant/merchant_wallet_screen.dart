@@ -18,7 +18,9 @@ import 'package:ell_tall_market/widgets/app_shimmer.dart';
 import 'package:ell_tall_market/utils/responsive_helper.dart';
 
 class MerchantWalletScreen extends StatefulWidget {
-  const MerchantWalletScreen({super.key});
+  const MerchantWalletScreen({super.key, this.storeId});
+
+  final String? storeId;
 
   @override
   State<MerchantWalletScreen> createState() => _MerchantWalletScreenState();
@@ -110,7 +112,9 @@ class _MerchantWalletScreenState extends State<MerchantWalletScreen>
         throw Exception('لم يتم العثور على بيانات التاجر');
       }
 
-      final scope = await MerchantStoreScope.require(storeId: _selectedStore?.id);
+      final scope = await MerchantStoreScope.require(
+        storeId: _selectedStore?.id ?? widget.storeId,
+      );
       if (merchant.id != Supabase.instance.client.auth.currentUser?.id) {
         throw StateError('هذا الحساب غير مصرح له بعرض المحفظة.');
       }

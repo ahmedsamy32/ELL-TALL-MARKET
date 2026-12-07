@@ -4,6 +4,16 @@ import 'package:ell_tall_market/screens/shared/advanced_map_screen.dart';
 import 'package:ell_tall_market/services/location_service.dart';
 
 class AddressService {
+  static Future<List<AddressModel>> getSavedAddresses(String userId) async {
+    final rows = await Supabase.instance.client
+        .from('addresses')
+        .select()
+        .eq('client_id', userId)
+        .order('is_default', ascending: false)
+        .order('created_at', ascending: false);
+    return rows.map(AddressModel.fromMap).toList();
+  }
+
   static Map<String, String> extractComponentsFromDetails(
     MapLocationDetails details,
   ) {

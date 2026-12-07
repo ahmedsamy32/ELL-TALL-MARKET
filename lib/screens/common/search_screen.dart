@@ -839,7 +839,7 @@ class _SearchScreenState extends State<SearchScreen> {
     final colorScheme = Theme.of(context).colorScheme;
     final locationProvider = Provider.of<LocationProvider>(context);
 
-    if (!locationProvider.hasLocation) {
+    if (!locationProvider.hasDeliveryLocation) {
       final isDeniedForever = LocationUiText.isDeniedForever(locationProvider);
       final isServiceOff = LocationUiText.isServiceOff(locationProvider);
       final message = LocationUiText.message(locationProvider);

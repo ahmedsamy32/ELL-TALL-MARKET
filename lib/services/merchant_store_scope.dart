@@ -3,7 +3,6 @@ import 'package:ell_tall_market/models/order_model.dart' hide OrderStatus;
 import 'package:ell_tall_market/models/product_model.dart';
 import 'package:ell_tall_market/models/store_model.dart';
 import 'package:ell_tall_market/core/logger.dart';
-import 'package:ell_tall_market/services/notification_service.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 /// Store ownership is resolved from Supabase Auth for every merchant entry point.
@@ -189,15 +188,6 @@ class MerchantStoreScope {
       throw StateError('الطلب غير جاهز للانتقال إلى الحالة التالية.');
     }
     await _setKitchenOrderStatus(order, next);
-    if (next == OrderStatus.ready && store.usesPlatformDelivery) {
-      await NotificationServiceEnhanced.instance.notifyCaptainsOfAvailableOrder(
-        orderId: order.id,
-        storeId: storeId,
-        storeName: store.name,
-        totalAmount: order.totalAmount,
-        deliveryFee: order.deliveryFee,
-      );
-    }
   }
 
   Future<void> rejectKitchenOrder(OrderModel order) async {

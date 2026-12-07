@@ -2970,17 +2970,8 @@ class _NotificationsBottomSheetContentState extends State<_NotificationsBottomSh
     BuildContext context,
     NotificationModel notification,
   ) {
-    final data = Map<String, dynamic>.from(notification.data ?? {});
-    data.putIfAbsent('target_role', () => notification.targetRole);
-    if (!data.containsKey('type') && notification.type != null) {
-      data['type'] = notification.type!.value;
-    }
-
-    debugPrint('📬 Tapped Notification: ${notification.title}');
-    debugPrint('📊 Notification Type: ${notification.type}');
-    debugPrint('📦 Notification Data: $data');
-
-    // استخدام الموجه الذكي الموحد في خدمة الإشعارات
-    NotificationServiceEnhanced.instance.handleNotificationAction(data);
+    NotificationServiceEnhanced.instance.handleNotificationAction(
+      notification.actionData,
+    );
   }
 }

@@ -18,6 +18,7 @@ class MerchantOrdersScreen extends StatefulWidget {
   const MerchantOrdersScreen({
     super.key,
     this.scope,
+    this.storeId,
     this.onKitchenOrderChanged,
     this.isAcceptingOrders,
     this.isUpdatingStore = false,
@@ -25,6 +26,7 @@ class MerchantOrdersScreen extends StatefulWidget {
   });
 
   final MerchantStoreScope? scope;
+  final String? storeId;
   final VoidCallback? onKitchenOrderChanged;
   final bool? isAcceptingOrders;
   final bool isUpdatingStore;
@@ -96,7 +98,8 @@ class _MerchantOrdersScreenState extends State<MerchantOrdersScreen> {
     _failed = false;
     _updatingStore = false;
     try {
-      final scope = widget.scope ?? await MerchantStoreScope.resolve();
+      final scope = widget.scope ??
+          await MerchantStoreScope.resolve(storeId: widget.storeId);
       if (!mounted || request != _request) return;
       if (scope == null || !scope.isCurrent) {
         setState(() => _loading = false);

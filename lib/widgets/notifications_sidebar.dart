@@ -466,14 +466,10 @@ class _NotificationsSidebarState extends State<NotificationsSidebar> {
       provider.markAsRead(notification.id);
     }
 
-    final data = Map<String, dynamic>.from(notification.data ?? {});
-    data.putIfAbsent('target_role', () => notification.targetRole);
-    if (!data.containsKey('type') && notification.type != null) {
-      data['type'] = notification.type!.value;
-    }
-
     Navigator.of(context).pop();
-    NotificationServiceEnhanced.instance.handleNotificationAction(data);
+    NotificationServiceEnhanced.instance.handleNotificationAction(
+      notification.actionData,
+    );
   }
 
   /// ✅ تحديد الكل كقراءة

@@ -131,6 +131,15 @@ class NotificationModel with BaseModelMixin {
   String get typeDisplayName => type?.displayName ?? 'غير محدد';
   bool get hasData => data != null && data!.isNotEmpty;
 
+  Map<String, dynamic> get actionData => {
+    ...?data,
+    'notification_id': id,
+    'target_role': targetRole,
+    if (userId != null) 'user_id': userId,
+    if (storeId != null) 'store_id': storeId,
+    if (type != null) 'notification_type': type!.value,
+  };
+
   String get createdAtRelative {
     final now = DateTime.now();
     final difference = now.difference(createdAt);

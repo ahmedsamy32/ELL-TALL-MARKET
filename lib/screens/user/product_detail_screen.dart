@@ -25,12 +25,20 @@ import 'package:ell_tall_market/utils/responsive_helper.dart';
 import 'package:ell_tall_market/utils/helpers.dart';
 import 'package:ell_tall_market/models/coupon_model.dart';
 import 'package:ell_tall_market/services/coupon_service.dart';
+import 'package:ell_tall_market/providers/location_provider.dart';
 
 
 class ProductDetailScreen extends StatefulWidget {
   final ProductModel product;
+  final List<String>? allowedStoreIds;
+  final bool requiresDeliveryAddress;
 
-  const ProductDetailScreen({required this.product, super.key});
+  const ProductDetailScreen({
+    required this.product,
+    this.allowedStoreIds,
+    this.requiresDeliveryAddress = false,
+    super.key,
+  });
 
   @override
   State<ProductDetailScreen> createState() => _ProductDetailScreenState();
@@ -145,16 +153,18 @@ class _ProductDetailScreenState extends State<ProductDetailScreen> {
       _offersLoadFailed = false;
     });
     try {
-      final offers = await ProductService.getMarketplaceOffers(widget.product);
+      final offers = await ProductService.getMarketplaceOffers(
+        widget.product,
+        allowedStoreIds: widget.allowedStoreIds,
+      );
       if (!mounted) return;
 
-      final initialOffer = offers.first;
       setState(() {
         _sellerOffers = offers;
         _isLoadingOffers = false;
       });
-      if (!identical(_product, initialOffer)) {
-        _activateOffer(initialOffer);
+      if (offers.isNotEmpty && !identical(_product, offers.first)) {
+        _activateOffer(offers.first);
       }
     } catch (error, stackTrace) {
       AppLogger.error('Error loading product offers', error, stackTrace);
@@ -476,7 +486,11 @@ class _ProductDetailScreenState extends State<ProductDetailScreen> {
     Navigator.push(
       context,
       MaterialPageRoute(
-        builder: (context) => ProductDetailScreen(product: product),
+        builder: (context) => ProductDetailScreen(
+          product: product,
+          allowedStoreIds: widget.allowedStoreIds,
+          requiresDeliveryAddress: widget.requiresDeliveryAddress,
+        ),
       ),
     );
   }
@@ -2405,12 +2419,29 @@ class _ProductDetailScreenState extends State<ProductDetailScreen> {
     );
   }
 
+  String? get _deliveryMessage {
+    if (widget.requiresDeliveryAddress ||
+        context.read<LocationProvider>().requiresDeliveryAddressConfirmation) {
+      return 'اختر عنوان توصيل كامل لتأكيد التغطية.';
+    }
+    if (widget.allowedStoreIds?.contains(_product.storeId) == false) {
+      return 'هذا العرض غير متاح لعنوانك.';
+    }
+    if (_store?.canAcceptOrders == false) {
+      return 'المتجر لا يستقبل طلبات حاليًا.';
+    }
+    return null;
+  }
+
   Widget _buildBottomBar() {
     final theme = Theme.of(context);
     final isOutOfStock = !_product.isAvailable;
     final isLowStock = !_product.isRestaurantItem && _product.isAvailable && _product.stockQuantity < 10;
     final canAddToCart =
-        !_isLoadingOffers && !_isLoadingVariants && !isOutOfStock;
+        !_isLoadingOffers &&
+        !_isLoadingVariants &&
+        !isOutOfStock &&
+        _deliveryMessage == null;
 
     return Container(
       decoration: BoxDecoration(
@@ -2432,6 +2463,11 @@ class _ProductDetailScreenState extends State<ProductDetailScreen> {
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
+          if (_deliveryMessage case final message?)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 8),
+              child: Text(message, textAlign: TextAlign.center),
+            ),
           // عرض حالة المخزون
           if (!_isLoadingOffers && isOutOfStock)
             Container(
@@ -2579,6 +2615,7 @@ class _ProductDetailScreenState extends State<ProductDetailScreen> {
   }
 
   Future<void> _handleAddToCart() async {
+    if (_deliveryMessage != null) return;
     if (_isLoadingOffers || _isLoadingVariants || !_product.isAvailable) return;
     final product = _product;
     final authProvider = Provider.of<SupabaseProvider>(context, listen: false);

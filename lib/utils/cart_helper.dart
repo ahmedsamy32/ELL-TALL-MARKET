@@ -53,6 +53,13 @@ class CartHelper {
     Map<String, dynamic>? options,
     ProductVariant? variant,
   ) async {
+    final locationProvider = context.read<LocationProvider>();
+    if (locationProvider.requiresDeliveryAddressConfirmation) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('اختر عنوان توصيل كامل لتأكيد التغطية.')),
+      );
+      return;
+    }
     _checkLoginAndNavigate(context, () async {
       // Ensure context is still valid
       if (!context.mounted) return;
@@ -85,14 +92,10 @@ class CartHelper {
       }
 
       // Check Delivery Conflict (يستعلم delivery_mode للمتجر الجديد لو مختلف)
-      final locationProvider = Provider.of<LocationProvider>(
-        context,
-        listen: false,
-      );
       final conflict = await cartProvider.checkDeliveryModeConflictByStoreId(
         productStoreId: product.storeId,
-        userLat: locationProvider.latitude,
-        userLng: locationProvider.longitude,
+        userLat: locationProvider.deliveryLatitude,
+        userLng: locationProvider.deliveryLongitude,
       );
 
       if (!context.mounted) return;

@@ -4,6 +4,7 @@ import 'package:provider/provider.dart';
 import 'package:ell_tall_market/providers/supabase_provider.dart';
 import 'package:ell_tall_market/utils/app_routes.dart';
 import 'package:ell_tall_market/services/app_update_service.dart';
+import 'package:ell_tall_market/services/notification_service.dart';
 import 'package:ell_tall_market/utils/helpers.dart';
 
 import '../../models/profile_model.dart';
@@ -73,6 +74,11 @@ class _SplashScreenState extends State<SplashScreen> {
         return;
       }
 
+      if (authProvider.isLoggedIn && authProvider.currentUserProfile == null) {
+        await authProvider.refreshCurrentProfile();
+        if (!mounted) return;
+      }
+
       final user = authProvider.currentUserProfile;
       AppLogger.info(
         '🔍 SplashScreen: المستخدم الحالي: ${user?.email ?? 'لا يوجد مستخدم'}',
@@ -114,6 +120,9 @@ class _SplashScreenState extends State<SplashScreen> {
         );
         Navigator.pushReplacementNamed(context, AppRoutes.onboarding);
       }
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        NotificationServiceEnhanced.instance.completeStartupNavigation();
+      });
     } catch (e, stackTrace) {
       AppLogger.error('❌ SplashScreen: خطأ في _checkAuthAndRedirect', e);
       AppLogger.info('📋 StackTrace: $stackTrace');

@@ -172,7 +172,7 @@ class DeliveryCompanyWalletService {
         throw Exception('يجب تسجيل الدخول لإرسال طلب الشحن');
       }
 
-      final response = await _supabase
+      await _supabase
           .from('delivery_company_wallet_topups')
           .insert({
             'company_id': companyId,
@@ -181,25 +181,7 @@ class DeliveryCompanyWalletService {
             'instapay_reference': instapayReference,
             'notes': notes,
             'requested_by': userId,
-          })
-          .select('id')
-          .single();
-
-      final topupId = response['id']?.toString();
-      try {
-        final companyName = await _getCompanyName(companyId);
-        if (topupId != null) {
-          await NotificationServiceEnhanced.instance
-              .notifyAdminOfDeliveryCompanyTopupRequested(
-                topupId: topupId,
-                companyId: companyId,
-                companyName: companyName,
-                amount: amount,
-              );
-        }
-      } catch (e) {
-        AppLogger.warning('Failed to notify admin of office topup', e);
-      }
+          });
 
       return true;
     } catch (e) {
@@ -218,9 +200,6 @@ class DeliveryCompanyWalletService {
         params: {'p_topup_id': topupId, 'p_notes': notes},
       );
       if (response is Map<String, dynamic>) {
-        if (response['success'] == true) {
-          await notifyTopupReviewed(topupId, status: 'approved');
-        }
         return response;
       }
       return {'success': false, 'error': 'unexpected_response'};
@@ -240,9 +219,6 @@ class DeliveryCompanyWalletService {
         params: {'p_topup_id': topupId, 'p_notes': notes},
       );
       if (response is Map<String, dynamic>) {
-        if (response['success'] == true) {
-          await notifyTopupReviewed(topupId, status: 'rejected');
-        }
         return response;
       }
       return {'success': false, 'error': 'unexpected_response'};
@@ -261,55 +237,6 @@ class DeliveryCompanyWalletService {
     } catch (e) {
       AppLogger.error('Error creating delivery office receipt URL', e);
       return null;
-    }
-  }
-
-  static Future<void> notifyTopupReviewed(
-    String topupId, {
-    required String status,
-  }) async {
-    try {
-      final topupResponse = await _supabase
-          .from('delivery_company_wallet_topups')
-          .select(
-            'company_id, amount, company:delivery_companies(company_name, admin_id)',
-          )
-          .eq('id', topupId)
-          .maybeSingle();
-
-      if (topupResponse == null) return;
-
-      final companyId = topupResponse['company_id'] as String?;
-      if (companyId == null) return;
-
-      final companyMap = topupResponse['company'] as Map<String, dynamic>?;
-      final companyName =
-          companyMap?['company_name']?.toString() ?? 'مكتب التوصيل';
-      final adminId = companyMap?['admin_id'] as String?;
-      final amount = (topupResponse['amount'] as num?)?.toDouble() ?? 0.0;
-
-      if (adminId == null) return;
-
-      await NotificationServiceEnhanced.instance
-          .notifyAdminOfDeliveryCompanyTopupReviewed(
-            topupId: topupId,
-            companyId: companyId,
-            companyName: companyName,
-            amount: amount,
-            status: status,
-          );
-
-      await NotificationServiceEnhanced.instance
-          .notifyDeliveryOfficeOfTopupStatus(
-            adminId: adminId,
-            companyId: companyId,
-            companyName: companyName,
-            topupId: topupId,
-            amount: amount,
-            status: status,
-          );
-    } catch (e) {
-      AppLogger.warning('Failed to notify office topup review', e);
     }
   }
 

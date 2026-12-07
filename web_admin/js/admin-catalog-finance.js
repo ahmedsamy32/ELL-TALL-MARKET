@@ -100,8 +100,8 @@
     return `<label class="form-group">${label}<input type="${type}" name="${name}" value="${e(value)}" ${attributes}></label>`;
   }
 
-  function textarea(label, name, value) {
-    return `<label class="form-group full-width">${label}<textarea rows="3" name="${name}">${e(value)}</textarea></label>`;
+  function textarea(label, name, value, attributes = "") {
+    return `<label class="form-group full-width">${label}<textarea rows="3" name="${name}" ${attributes}>${e(value)}</textarea></label>`;
   }
 
   function select(label, name, entries, value = "", attributes = "") {
@@ -378,7 +378,8 @@
       const listed = stores.length ? "<ul>" + stores.map(store =>
         `<li>${e(store.name)} · ${store.is_active ? "نشط" : "غير نشط"}</li>`).join("") + "</ul>" : "<p>لا توجد متاجر مرتبطة به حاليًا.</p>";
       open("اعتماد متاجر «" + (user.full_name || user.email) + "»",
-        listed + form("merchant", select("اعتماد التاجر ومتاجره المرتبطة", "approved", yesNo, !!merchants[0].is_verified)),
+        listed + form("merchant", select("اعتماد التاجر ومتاجره المرتبطة", "approved", yesNo, !!merchants[0].is_verified) +
+          textarea("سبب تعليق الحساب (اختياري)", "reason", "", 'maxlength="500"')),
         { view, record: user });
     } catch (error) {
       if (context === dialogState) dialogStatus(error.message, true);
@@ -403,7 +404,9 @@
   function topupEditor(view, topup, approve) {
     const label = approve ? "الموافقة على طلب الشحن" : "رفض طلب الشحن";
     const fields = field("مبلغ التحويل (ج.م)", "amount", topup.amount, "number", 'required min="0.01" step="0.01"') +
-      field("مرجع إنستا باي", "reference", topup.instapay_reference) + textarea("ملاحظات المراجعة", "notes", topup.notes);
+      field("مرجع إنستا باي", "reference", topup.instapay_reference) +
+      (approve ? textarea("ملاحظات المراجعة", "notes", topup.notes, 'maxlength="500"')
+        : textarea("سبب رفض الشحن", "notes", "", 'required maxlength="500"'));
     open(label, form("topup", fields, label), { view, record: topup, approve, scope: view.data.scope });
   }
 
@@ -472,7 +475,8 @@
 
   function reviewEditor(view, product) {
     open("مراجعة «" + product.name + "»", form("review",
-      select("قرار المراجعة", "review_status", Object.entries(review), product.review_status, "required")), { view, record: product });
+      select("قرار المراجعة", "review_status", Object.entries(review), product.review_status, "required") +
+      textarea("سبب الرفض (اختياري)", "reason", "", 'maxlength="500"')), { view, record: product });
   }
 
   async function editWarehouseProduct(record) {
@@ -599,22 +603,33 @@
     user: (data, state) => saveUser(data, state.record),
     tier: (data, state) => saveTier(data, state.record),
     settings: data => saveSettings(data),
-    merchant: (data, state) => rpc("admin_set_catalog_merchant", {
-      p_merchant_id: state.record.id, p_approved: flag(data, "approved") }),
-    topup: (data, state) => rpc("admin_review_catalog_topup", {
-      p_scope: state.scope, p_topup_id: state.record.id, p_approve: state.approve,
-      p_expected_amount: Number(state.record.amount), p_expected_reference: state.record.instapay_reference ?? null,
-      p_amount: decimal(data, "amount"), p_reference: optional(data, "reference"), p_notes: optional(data, "notes") }),
+    merchant: (data, state) => {
+      const approved = flag(data, "approved");
+      return rpc("admin_set_catalog_merchant", {
+        p_merchant_id: state.record.id, p_approved: approved,
+        p_reason: approved ? null : optional(data, "reason")
+      });
+    },
+    topup: (data, state) => {
+      const notes = optional(data, "notes");
+      if (!state.approve && !notes) throw new Error("أدخل سبب رفض طلب الشحن.");
+      return rpc("admin_review_catalog_topup", {
+        p_scope: state.scope, p_topup_id: state.record.id, p_approve: state.approve,
+        p_expected_amount: Number(state.record.amount), p_expected_reference: state.record.instapay_reference ?? null,
+        p_amount: decimal(data, "amount"), p_reference: optional(data, "reference"), p_notes: notes
+      });
+    },
     adjust: (data, state) => rpc("admin_adjust_catalog_wallet", {
       p_request_id: state.requestId, p_scope: state.scope, p_owner_id: text(data, "owner"),
       p_amount: decimal(data, "amount"), p_credit: flag(data, "credit"), p_notes: optional(data, "notes") }),
     review: async (data, state) => {
       const decision = text(data, "review_status");
       if (!Object.hasOwn(review, decision)) throw new Error("اختر قرار مراجعة صالحًا.");
-      await write(supabase.from("products").update({
-        review_status: decision, is_active: decision === "approved",
-        is_featured: decision === "approved" && state.record.is_featured
-      }).eq("id", state.record.id), state.record.updated_at);
+      await rpc("admin_review_catalog_product", {
+        p_product_id: state.record.id, p_status: decision,
+        p_reason: decision === "rejected" ? optional(data, "reason") : null,
+        p_expected_updated_at: state.record.updated_at ?? null
+      });
       await loadInventory();
     },
     delete: (data, state) => removeRecord(state.view, state.record)
@@ -858,5 +873,36 @@
     if (activeView?.key === "products") return load(activeView);
   }
 
-  window.AdminCatalogFinance = { init, setSession, show, refreshProducts };
+  function setWalletScopeFromNotification(scope, event) {
+    const view = views.catalogWalletTab;
+    if (!session || !view || !Object.hasOwn(wallets, scope)) return;
+    view.form.elements.scope.value = scope;
+    if (event === "wallet_topup_submitted") view.form.elements.state.value = "pending";
+    view.page = 0;
+    if (activeView === view) load(view);
+  }
+
+  async function openReviewFromNotification(data) {
+    const isMerchant = data.event === "merchant_registered";
+    const id = isMerchant ? data.merchant_id : data.product_id;
+    const view = isMerchant ? views.catalogUsersTab : views.catalogProductsTab;
+    const actor = session;
+    if (!actor || !view || activeView !== view || !id) return;
+    try {
+      const query = isMerchant
+        ? supabase.from("profiles").select("id, full_name, email").eq("role", "merchant")
+        : supabase.from("products").select("id, name, review_status, updated_at");
+      const [record] = await rows(query.eq("id", id).limit(1));
+      if (session !== actor || activeView !== view) return;
+      if (!record) throw new Error("تعذّر العثور على السجل المرتبط بالإشعار.");
+      if (isMerchant) await merchantEditor(view, record);
+      else reviewEditor(view, record);
+    } catch (error) {
+      if (session === actor && activeView === view) alertFor(view, error.message, true);
+    }
+  }
+
+  window.AdminCatalogFinance = {
+    init, setSession, show, refreshProducts, setWalletScopeFromNotification, openReviewFromNotification
+  };
 })();

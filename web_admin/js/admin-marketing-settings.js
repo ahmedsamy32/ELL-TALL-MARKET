@@ -459,14 +459,15 @@
   }
 
   const blockTypes = {
-    banners: "البانرات الإعلانية", today_deals: "عروض اليوم", featured_stores: "المتاجر المميزة",
-    categories: "الأقسام", new_products: "أحدث المنتجات", featured_products: "المنتجات المميزة",
+    banners: "البانرات الإعلانية", today_deals: "عروض اليوم", featured_stores: "متاجر قريبة منك",
+    categories: "الأقسام", new_products: "أحدث المنتجات", featured_products: "متاح للطلب",
     heading: "عنوان", text: "نص", spacer: "مسافة"
   };
   const builtInBlocks = Object.keys(blockTypes).slice(0, 6);
   const defaultBlocks = () => builtInBlocks.map(type => ({ type, enabled: true }));
   const preferences = {
     app_maintenance_mode: ["وضع الصيانة", "boolean", false],
+    notification_promotions_enabled: ["إرسال إشعارات الكوبونات والعروض للعملاء المشتركين", "boolean", false],
     app_minimum_order_amount: ["الحد الأدنى لأصناف طلب كل متجر (ج.م)", "number", 0],
     shop_order_commission_percent: ["عمولة المنصة من طلبات المتاجر الجديدة (%)", "number", 5],
     app_payment_cash_enabled: ["السماح بالدفع النقدي", "boolean", true],
@@ -591,6 +592,7 @@
     sections.push(group("الطلبات والعمولة", ["app_maintenance_mode", "app_minimum_order_amount", "shop_order_commission_percent"].map(pref).join("")));
     sections.push(group("الدفع وشحن المحافظ", ["app_payment_cash_enabled", "app_payment_card_enabled", "app_payment_wallet_enabled",
       "admin_instapay_address", "admin_instapay_phone"].map(pref).join("")));
+    sections.push(group("الإشعارات التسويقية", pref("notification_promotions_enabled")));
     view.content.innerHTML = `<form id="marketingSettingsForm">${sections.join("")}</form>`;
   }
 

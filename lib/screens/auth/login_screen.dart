@@ -9,6 +9,7 @@ import 'package:ell_tall_market/utils/app_routes.dart';
 import 'package:ell_tall_market/utils/snackbar_helper.dart';
 import 'package:ell_tall_market/utils/validators.dart';
 import 'package:ell_tall_market/core/logger.dart';
+import 'package:ell_tall_market/core/secure_local_storage.dart';
 import 'package:ell_tall_market/models/profile_model.dart';
 import 'package:ell_tall_market/widgets/app_shimmer.dart';
 import 'package:ell_tall_market/utils/responsive_helper.dart';
@@ -31,6 +32,9 @@ class _LoginScreenState extends State<LoginScreen> {
   final _emailFocus = FocusNode();
   final _passwordFocus = FocusNode();
   bool _rememberMe = false;
+  bool _rememberMeChanged = false;
+  late final Future<void> _rememberMeLoad;
+  Future<void> _rememberMeWrite = Future.value();
   bool _obscurePassword = true;
   bool _isLoading = false;
   AutovalidateMode _autovalidateMode = AutovalidateMode.disabled;
@@ -39,10 +43,11 @@ class _LoginScreenState extends State<LoginScreen> {
   void initState() {
     super.initState();
 
-    _loadRememberMeState();
+    _rememberMeLoad = _loadRememberMeState();
 
     // التحقق من وجود بريد إلكتروني مُرسل من صفحة التسجيل
     WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
       final args =
           ModalRoute.of(context)?.settings.arguments as Map<String, dynamic>?;
       if (args != null && args['prefillEmail'] != null) {
@@ -67,10 +72,12 @@ class _LoginScreenState extends State<LoginScreen> {
       final remember = prefs.getBool(_rememberMeKey) ?? false;
       final rememberedEmail = prefs.getString(_rememberedEmailKey) ?? '';
 
-      if (!mounted) return;
+      if (!mounted || _rememberMeChanged) return;
       setState(() {
         _rememberMe = remember;
-        if (remember && rememberedEmail.isNotEmpty) {
+        if (remember &&
+            rememberedEmail.isNotEmpty &&
+            _emailController.text.isEmpty) {
           _emailController.text = rememberedEmail;
         }
       });
@@ -79,27 +86,31 @@ class _LoginScreenState extends State<LoginScreen> {
     }
   }
 
-  Future<void> _persistRememberMeState({String? email}) async {
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      await prefs.setBool(_rememberMeKey, _rememberMe);
-
-      if (_rememberMe) {
-        final value = (email ?? _emailController.text).trim();
-        if (value.isNotEmpty) {
-          await prefs.setString(_rememberedEmailKey, value);
+  Future<void> _persistRememberMeState({String? email}) {
+    final remember = _rememberMe;
+    final verifiedEmail = email?.trim();
+    _rememberMeWrite = _rememberMeWrite.then((_) async {
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        await prefs.setBool(_rememberMeKey, remember);
+        if (!remember) {
+          await prefs.remove(_rememberedEmailKey);
+        } else if (verifiedEmail != null && verifiedEmail.isNotEmpty) {
+          await prefs.setString(_rememberedEmailKey, verifiedEmail);
         }
-      } else {
-        await prefs.remove(_rememberedEmailKey);
+      } catch (error) {
+        AppLogger.warning('[Login] تعذر حفظ إعداد تذكرني: $error');
       }
-    } catch (e) {
-      AppLogger.warning('[Login] تعذر حفظ إعداد تذكرني: $e');
-    }
+    });
+    return _rememberMeWrite;
   }
 
   void _toggleRememberMe() {
-    setState(() => _rememberMe = !_rememberMe);
-    _persistRememberMeState();
+    setState(() {
+      _rememberMeChanged = true;
+      _rememberMe = !_rememberMe;
+    });
+    unawaited(_persistRememberMeState());
   }
 
   @override
@@ -202,6 +213,7 @@ class _LoginScreenState extends State<LoginScreen> {
   }
 
   Future<void> _handleLogin(SupabaseProvider authProvider) async {
+    if (_isLoading) return;
     // تفعيل التحقق بعد أول محاولة تسجيل دخول
     if (!(_formKey.currentState?.validate() ?? false)) {
       setState(() => _autovalidateMode = AutovalidateMode.onUserInteraction);
@@ -285,6 +297,10 @@ class _LoginScreenState extends State<LoginScreen> {
       AppLogger.info("[Login] بدء تسجيل الدخول - Email: $email");
 
       // تسجيل الدخول عبر Supabase
+      await _rememberMeLoad;
+      if (!mounted) return;
+      await const SecureLocalStorage().setRememberSession(_rememberMe);
+      if (!mounted) return;
       final success = await authProvider.signIn(email, password);
 
       if (!mounted) return;
@@ -532,6 +548,10 @@ class _LoginScreenState extends State<LoginScreen> {
         context,
         listen: false,
       );
+      await _rememberMeLoad;
+      if (!mounted) return;
+      await const SecureLocalStorage().setRememberSession(_rememberMe);
+      if (!mounted) return;
 
       final useOAuth = useBrowser || kIsWeb ||
           defaultTargetPlatform == TargetPlatform.windows || 
@@ -1291,8 +1311,9 @@ class _LoginScreenState extends State<LoginScreen> {
   Widget _buildSignupLink(ThemeData theme) {
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 16),
-      child: Row(
-        mainAxisAlignment: MainAxisAlignment.center,
+      child: Wrap(
+        alignment: WrapAlignment.center,
+        crossAxisAlignment: WrapCrossAlignment.center,
         children: [
           Text(
             "ليس لديك حساب؟ ",

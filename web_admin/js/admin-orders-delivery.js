@@ -11,6 +11,17 @@
     ready: "جاهز", picked_up: "تم الاستلام", in_transit: "في الطريق",
     delivered: "تم التوصيل", cancelled: "ملغي"
   };
+  const otherOrderStates = {
+    accepted: "تم القبول", assigned: "تم الإسناد", ready_for_pickup: "جاهز للاستلام",
+    in_delivery: "جارٍ التوصيل", out_for_delivery: "خرج للتوصيل", on_the_way: "في الطريق",
+    completed: "مكتمل", rejected: "مرفوض", refunded: "تم رد المبلغ"
+  };
+  const notificationTabs = new Map([
+    ["order_created", "adminOrdersTab"], ["order_cancelled", "adminOrdersTab"],
+    ["wallet_topup_submitted", "catalogWalletTab"], ["store_wallet_auto_closed", "catalogWalletTab"],
+    ["merchant_registered", "catalogUsersTab"],
+    ["product_submitted", "catalogProductsTab"], ["product_updated", "catalogProductsTab"]
+  ]);
   const paymentMethod = { cash: "نقدي", card: "بطاقة", wallet: "محفظة" };
   const paymentStatus = { pending: "قيد الدفع", paid: "مدفوع", failed: "فشل الدفع" };
   const pageSize = 25;
@@ -21,13 +32,16 @@
   let dialogRequest;
   let dialogBusy = false;
   let pendingRemoval;
+  let pendingCompanySettlement;
   let orderChannel;
   let channelRemoval = Promise.resolve();
   let liveOrdersSession;
   let pendingCountRequest;
   let orderRefreshTimer;
   let toastTimer;
-  let toastOrderId;
+  let visibleNotification;
+  const notificationQueue = [];
+  const seenNotificationIds = new Set();
   let orderAudio;
   let invoiceRequest;
 
@@ -37,6 +51,11 @@
   const money = value => `${format(value)} ج.م`;
   const when = value => value && Number.isFinite(Date.parse(value)) ? date.format(new Date(value)) : "—";
   const orderNumber = order => order.order_number || order.id.slice(0, 8).toUpperCase();
+  const orderStatusLabel = status => {
+    if (Object.hasOwn(states, status)) return states[status];
+    return Object.hasOwn(otherOrderStates, status) ? otherOrderStates[status] : "حالة غير محددة";
+  };
+  const isRecordId = value => /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(value ?? "");
   const name = captain => captain.profiles?.full_name || captain.contact_phone || captain.id.slice(0, 8);
   const text = (object, field) => String(object.get(field) || "").trim();
   const optional = (object, field) => text(object, field) || null;
@@ -143,7 +162,7 @@
 
   function hideOrderToast() {
     clearTimeout(toastTimer);
-    toastOrderId = null;
+    visibleNotification = null;
     const toast = $("adminOrderToast");
     if (toast) {
       toast.hidden = true;
@@ -151,30 +170,83 @@
     }
   }
 
-  async function notifyNewOrder(order, liveSession) {
-    if (!order?.id || liveOrdersSession !== liveSession) return;
-    playOrderSound();
+  function queueAdminNotification(notification, liveSession) {
+    if (liveOrdersSession !== liveSession || notification?.user_id !== session ||
+        !notification.id || seenNotificationIds.has(notification.id)) return;
+    seenNotificationIds.add(notification.id);
+    notificationQueue.push(notification);
+    showNextAdminNotification(liveSession);
+  }
+
+  function showNextAdminNotification(liveSession) {
+    if (liveOrdersSession !== liveSession || visibleNotification || !notificationQueue.length) return;
     const toast = $("adminOrderToast");
     if (!toast) return;
-    hideOrderToast();
-    toastOrderId = order.id;
-    toast.innerHTML = `<p class="admin-order-toast-message" role="status"><strong>طلب جديد #${html(orderNumber(order))}</strong>
-      <span><bdi data-order-toast-customer>${html(order.client_phone || "العميل")}</bdi> · ${money(order.total_amount)}</span></p>
-      <div class="admin-order-toast-actions"><button type="button" class="btn btn-primary btn-sm" data-order-toast-invoice>
-        <i class="fa-solid fa-print" aria-hidden="true"></i> عرض وطباعة الفاتورة</button>
-        <button type="button" class="btn btn-outline btn-sm" data-order-toast-close aria-label="إغلاق إشعار الطلب">×</button></div>`;
+    const notification = notificationQueue.shift();
+    visibleNotification = notification;
+    const event = notification.data?.event;
+    const orderId = notification.data?.order_id;
+    const hasInvoice = event === "order_created" && isRecordId(orderId);
+    const canOpen = notificationTabs.has(event);
+    const label = event === "order_created" || event === "order_cancelled" ? "عرض الطلب" : "عرض التفاصيل";
+    toast.innerHTML = `<p class="admin-order-toast-message"><strong>${html(notification.title || "إشعار جديد")}</strong>
+      <span>${html(notification.body)}</span>${hasInvoice ? '<span data-order-toast-customer hidden></span>' : ""}</p>
+      <div class="admin-order-toast-actions">${canOpen ? `<button type="button" class="btn btn-primary btn-sm" data-order-toast-open>${label}</button>` : ""}
+        ${hasInvoice ? '<button type="button" class="btn btn-outline btn-sm" data-order-toast-invoice><i class="fa-solid fa-print" aria-hidden="true"></i> عرض وطباعة الفاتورة</button>' : ""}
+        <button type="button" class="btn btn-outline btn-sm" data-order-toast-close aria-label="إغلاق الإشعار">×</button></div>`;
     toast.hidden = false;
-    toastTimer = setTimeout(hideOrderToast, 15000);
+    const announcement = $("adminNotificationAnnouncement");
+    if (announcement) announcement.textContent = [notification.title, notification.body].filter(Boolean).join(". ");
+    playOrderSound();
+    toastTimer = setTimeout(() => closeAdminNotification(liveSession), 15000);
+    if (hasInvoice) loadToastCustomerName(orderId, notification, liveSession);
+  }
 
+  async function loadToastCustomerName(orderId, notification, liveSession) {
     try {
-      const [record] = await rows(supabase.from("orders").select("client:profiles!client_id(full_name, phone)")
-        .eq("id", order.id).limit(1));
-      if (liveOrdersSession !== liveSession || toastOrderId !== order.id) return;
-      const customer = toast.querySelector("[data-order-toast-customer]");
-      customer.textContent = record?.client?.full_name || order.client_phone || record?.client?.phone || "العميل";
+      const [record] = await rows(supabase.from("orders").select("client_phone, client:profiles!client_id(full_name, phone)")
+        .eq("id", orderId).limit(1));
+      if (liveOrdersSession !== liveSession || visibleNotification !== notification) return;
+      const customerName = record?.client?.full_name || record?.client_phone || record?.client?.phone;
+      const customer = $("adminOrderToast")?.querySelector("[data-order-toast-customer]");
+      if (customer && customerName) {
+        customer.textContent = `العميل: ${customerName}`;
+        customer.hidden = false;
+      }
     } catch (error) {
       if (liveOrdersSession === liveSession) console.warn("تعذّر جلب اسم عميل الطلب", error);
     }
+  }
+
+  function closeAdminNotification(liveSession) {
+    hideOrderToast();
+    showNextAdminNotification(liveSession);
+  }
+
+  function openAdminNotification(notification) {
+    const data = notification.data || {};
+    const tabId = notificationTabs.get(data.event);
+    if (!tabId) return;
+    const tab = document.querySelector(`.nav-tab[data-tab="${tabId}"]`);
+    if (!tab) return;
+    if (tabId === "catalogWalletTab") {
+      window.AdminCatalogFinance?.setWalletScopeFromNotification?.(data.wallet_scope, data.event);
+    }
+    selectAdminTab(tab);
+    if (tabId === "adminOrdersTab" && isRecordId(data.order_id)) {
+      openOrder({ id: data.order_id, order_number: data.order_number }, "details");
+    } else if (tabId === "catalogUsersTab" || tabId === "catalogProductsTab") {
+      window.AdminCatalogFinance?.openReviewFromNotification?.(data);
+    }
+    markAdminNotificationRead(notification);
+  }
+
+  function markAdminNotificationRead(notification) {
+    if (notification.is_read || notification.user_id !== session) return;
+    response(supabase.from("notifications").update({ is_read: true })
+      .eq("id", notification.id).eq("user_id", session))
+      .then(() => { notification.is_read = true; })
+      .catch(error => console.warn("تعذّر تحديث حالة قراءة الإشعار", error));
   }
 
   function scheduleOrdersRefresh() {
@@ -192,6 +264,10 @@
     pendingCountRequest?.abort();
     pendingCountRequest = null;
     hideOrderToast();
+    notificationQueue.length = 0;
+    seenNotificationIds.clear();
+    const announcement = $("adminNotificationAnnouncement");
+    if (announcement) announcement.textContent = "";
     setPendingOrdersBadge(0);
     if (orderChannel) {
       const channel = orderChannel;
@@ -209,14 +285,21 @@
     await channelRemoval;
     if (liveOrdersSession !== liveSession) return;
     const changes = { schema: "public", table: "orders" };
-    orderChannel = supabase.channel("live-app-orders")
-      .on("postgres_changes", { ...changes, event: "INSERT" }, ({ new: order }) => {
-        if (liveOrdersSession !== liveSession) return;
-        scheduleOrdersRefresh();
-        notifyNewOrder(order, liveSession);
+    orderChannel = supabase.channel("live-admin-events")
+      .on("postgres_changes", { ...changes, event: "*" }, () => {
+        if (liveOrdersSession === liveSession) scheduleOrdersRefresh();
       })
-      .subscribe(status => {
-        if (status === "SUBSCRIBED" && liveOrdersSession === liveSession) refreshPendingOrders();
+      .on("postgres_changes", {
+        event: "INSERT", schema: "public", table: "notifications", filter: `user_id=eq.${session}`
+      }, ({ new: notification }) => {
+        queueAdminNotification(notification, liveSession);
+      })
+      .subscribe((status, error) => {
+        if (liveOrdersSession !== liveSession) return;
+        if (status === "SUBSCRIBED") refreshPendingOrders();
+        else if (status === "CHANNEL_ERROR" || status === "TIMED_OUT") {
+          console.warn("تعذّر استقبال الإشعارات اللحظية", error);
+        }
       });
   }
 
@@ -302,7 +385,7 @@
     fillTable(view, result.list, order => [
       `<bdi>#${html(orderNumber(order))}</bdi>`, when(order.created_at),
       html(order.client?.full_name || order.client_phone || order.client?.phone || "—"),
-      html(order.store?.name || "—"), badges(states[order.status] || order.status, order.status === "delivered" ? "success" : order.status === "cancelled" ? "danger" : "warning"),
+      html(order.store?.name || "—"), badges(orderStatusLabel(order.status), order.status === "delivered" ? "success" : order.status === "cancelled" || order.status === "rejected" ? "danger" : "warning"),
       money(order.total_amount), order.captain_id ? "كابتن" : order.delivery_company_id ? "شركة توصيل" : "غير مسند",
       actions(["details", "التفاصيل", order.id], ["order-edit", "إدارة", order.id],
         ["order-print", invoiceActionLabel, order.id], ["delete", "حذف", order.id, "danger"])
@@ -325,7 +408,8 @@
       html(company.owner_name || company.owner_email || "—"),
       `<bdi>${html(company.owner_phone || "—")}</bdi>`, format(company.commission_rate) + "٪",
       badges(company.is_active ? "مفعّلة" : "معطّلة", company.is_active ? "success" : "warning"),
-      actions(["edit", "تعديل", company.id], ["toggle", company.is_active ? "تعطيل" : "تفعيل", company.id], ["delete", "حذف", company.id, "danger"])
+      actions(["edit", "تعديل", company.id], ["settlement", "تسجيل تسوية مدفوعة", company.id],
+        ["toggle", company.is_active ? "تعطيل" : "تفعيل", company.id], ["delete", "حذف", company.id, "danger"])
     ]);
   }
 
@@ -737,7 +821,7 @@
   async function openOrder(order, mode) {
     const request = Symbol();
     dialogRequest = request;
-    openDialog("طلب #" + orderNumber(order), '<p class="dashboard-status" data-dialog-status role="status">جارٍ التحميل…</p>');
+    openDialog(order.order_number ? "طلب #" + order.order_number : "تفاصيل الطلب", '<p class="dashboard-status" data-dialog-status role="status">جارٍ التحميل…</p>');
     try {
       const [record] = await rows(supabase.from("orders")
         .select(labelsForOrders + ", tax_amount, discount_amount, delivery_notes, payment_method, payment_status, cancellation_reason")
@@ -784,7 +868,7 @@
       const subtotal = Math.max(0, numeric(record.total_amount) - numeric(record.delivery_fee) - numeric(record.tax_amount) + numeric(record.discount_amount));
       openDialog("تفاصيل الطلب #" + orderNumber(record),
         detailList([
-          ["الحالة", states[record.status]], ["تاريخ الطلب", when(record.created_at)],
+          ["الحالة", orderStatusLabel(record.status)], ["تاريخ الطلب", when(record.created_at)],
           ["العميل", record.client?.full_name], ["الهاتف", record.client_phone || record.client?.phone],
           ["المتجر", record.store?.name], ["عنوان العميل", record.delivery_address],
           ["ملاحظات التوصيل", record.delivery_notes], ["طريقة الدفع", paymentMethod[record.payment_method]],
@@ -831,6 +915,17 @@
     } catch (error) {
       if (dialogRequest === request) dialogMessage(error.message, true);
     }
+  }
+
+  function openCompanySettlement(company) {
+    dialogRequest = Symbol();
+    pendingCompanySettlement = { companyId: company.id, requestId: crypto.randomUUID() };
+    openDialog("تسجيل تسوية مدفوعة · " + company.company_name, editor("company-settlement",
+      `<p class="full-width">يُسجّل هذا الإجراء تحويلًا سبق دفعه للشركة، ويُخطر مسؤولها بالمبلغ المسدّد.</p>` +
+      field("المبلغ المدفوع (ج.م)", "amount", "", "number", 'required min="0.01" max="999999999999.99" step="0.01" inputmode="decimal"') +
+      field("مرجع التحويل", "reference", "", "text", 'required maxlength="120" autocomplete="off"') +
+      `<label class="full-width"><input type="checkbox" name="paid_confirmed" value="yes" required>
+        أؤكد أن المبلغ دُفع بالفعل للشركة وأن المرجع يخص هذا التحويل.</label>`, "تأكيد تسجيل التسوية"));
   }
 
   function openZone(zone = {}) {
@@ -901,6 +996,24 @@
     }
   }
 
+  async function saveCompanySettlement(data) {
+    const amountText = text(data, "amount");
+    const amount = Number(amountText);
+    const reference = text(data, "reference");
+    if (!pendingCompanySettlement || text(data, "paid_confirmed") !== "yes") {
+      throw new Error("أكّد أن التسوية دُفعت بالفعل قبل تسجيلها.");
+    }
+    if (!/^\d+(?:\.\d{1,2})?$/.test(amountText) || amount <= 0 || amount >= 1e12) {
+      throw new Error("أدخل مبلغًا بالجنيه المصري ضمن النطاق المسموح وبخانتين عشريتين على الأكثر.");
+    }
+    if (!reference || reference.length > 120) throw new Error("أدخل مرجع التحويل كما يظهر في إيصال الدفع.");
+    const { companyId, requestId } = pendingCompanySettlement;
+    const { data: settlement } = await response(supabase.rpc("admin_record_delivery_company_settlement", {
+      p_company_id: companyId, p_amount: amount, p_request_id: requestId, p_reference: reference
+    }));
+    if (settlement?.success === false) throw new Error(settlement.error || "تعذّر تسجيل التسوية.");
+  }
+
   async function handleEditor(event) {
     const form = event.target.closest("form[data-dialog-action]");
     if (!form) return;
@@ -916,6 +1029,7 @@
     dialogMessage("جارٍ الحفظ…");
     try {
       if (action === "company") await saveCompany(data);
+      else if (action === "company-settlement") await saveCompanySettlement(data);
       else if (action === "zone") await saveZone(data);
       else if (action === "delete") {
         const { table, record } = pendingRemoval;
@@ -924,7 +1038,11 @@
       if (activeSession !== session) return;
       if (remoteView?.key === "orders") refreshPendingOrders();
       $("adminDeliveryDialog").close();
-      if (await load(remoteView)) alertFor(remoteView, action === "delete" ? "تم الحذف." : "تم الحفظ.");
+      if (await load(remoteView)) {
+        const message = action === "delete" ? "تم الحذف."
+          : action === "company-settlement" ? "تم تسجيل التسوية المدفوعة." : "تم الحفظ.";
+        alertFor(remoteView, message);
+      }
     } catch (error) {
       if (activeSession === session) dialogMessage(error.message, true);
     } finally {
@@ -950,6 +1068,8 @@
     else if (action === "order-print") await printAppOrderInvoice(id);
     else if (action === "details" || action === "order-edit") {
       if (record) await openOrder(record, action);
+    } else if (action === "settlement" && companyView && record) {
+      openCompanySettlement(record);
     } else if (action === "new" || action === "edit") {
       if (action === "edit" && !record) return;
       if (companyView) await openCompany(record);
@@ -1019,6 +1139,7 @@
     session = id || null;
     activeView = null;
     dialogRequest = null;
+    pendingCompanySettlement = null;
     invoiceRequest = null;
     document.body.classList.remove("order-invoice-printing");
     const dialog = $("adminDeliveryDialog");
@@ -1083,11 +1204,19 @@
     dialog.addEventListener("close", () => {
       dialogRequest = null;
       pendingRemoval = null;
+      pendingCompanySettlement = null;
       $("adminDeliveryDialogBody").replaceChildren();
     });
     $("adminOrderToast")?.addEventListener("click", event => {
-      if (event.target.closest("[data-order-toast-close]")) hideOrderToast();
-      if (event.target.closest("[data-order-toast-invoice]")) printAppOrderInvoice(toastOrderId);
+      if (!visibleNotification) return;
+      if (event.target.closest("[data-order-toast-open]")) openAdminNotification(visibleNotification);
+      else if (event.target.closest("[data-order-toast-invoice]")) {
+        const orderId = visibleNotification.data?.order_id;
+        if (isRecordId(orderId)) {
+          markAdminNotificationRead(visibleNotification);
+          printAppOrderInvoice(orderId);
+        }
+      } else if (event.target.closest("[data-order-toast-close]")) closeAdminNotification(liveOrdersSession);
     });
     document.addEventListener("pointerdown", activateOrderAudio);
     document.addEventListener("keydown", activateOrderAudio);

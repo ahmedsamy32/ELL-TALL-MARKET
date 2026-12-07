@@ -12,6 +12,36 @@ import 'package:ell_tall_market/core/logger.dart';
 class AddressUtils {
   AddressUtils._();
 
+  static String normalizeDeliveryArea(String? input) {
+    return (input ?? '')
+        .trim()
+        .toLowerCase()
+        .replaceAll(RegExp('[أإآ]'), 'ا')
+        .replaceAll('ى', 'ي')
+        .replaceAll('ؤ', 'و')
+        .replaceAll('ئ', 'ي')
+        .replaceAll('ة', 'ه')
+        .replaceAll('ـ', '')
+        .replaceFirst(RegExp(r'^(محافظه|مدينه|مركز|حي|منطقه)\s+'), '')
+        .replaceAll(RegExp(r'[\-–—_,،.]'), ' ')
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .trim();
+  }
+
+  static bool matchesDeliveryArea({
+    required String? city,
+    required String? governorate,
+    required String? storeCity,
+    required String? storeGovernorate,
+  }) {
+    final normalizedCity = normalizeDeliveryArea(city);
+    final normalizedGovernorate = normalizeDeliveryArea(governorate);
+    return normalizedCity.isNotEmpty &&
+        normalizedGovernorate.isNotEmpty &&
+        normalizedCity == normalizeDeliveryArea(storeCity) &&
+        normalizedGovernorate == normalizeDeliveryArea(storeGovernorate);
+  }
+
   /// إزالة Plus Code من بداية النص
   /// مثال: "HQ5J+JV8، القاهرة" → "القاهرة"
   static String stripLeadingPlusCode(String input) {
@@ -197,13 +227,17 @@ class AddressUtils {
     Duration timeout = const Duration(seconds: 5),
   }) async {
     try {
-      final placemarks = await Geocoding().placemarkFromCoordinates(lat, lng).timeout(
-        timeout,
-        onTimeout: () {
-          AppLogger.warning('⏱️ Placemark timeout after ${timeout.inSeconds}s');
-          return <Placemark>[];
-        },
-      );
+      final placemarks = await Geocoding()
+          .placemarkFromCoordinates(lat, lng)
+          .timeout(
+            timeout,
+            onTimeout: () {
+              AppLogger.warning(
+                '⏱️ Placemark timeout after ${timeout.inSeconds}s',
+              );
+              return <Placemark>[];
+            },
+          );
       if (placemarks.isEmpty) return null;
 
       final placemark = placemarks.first;

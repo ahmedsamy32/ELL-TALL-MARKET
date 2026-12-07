@@ -15,6 +15,9 @@ import 'package:ell_tall_market/models/profile_model.dart';
 import 'package:ell_tall_market/utils/validators.dart';
 import 'package:ell_tall_market/screens/shared/advanced_map_screen.dart';
 import 'package:ell_tall_market/services/address_service.dart';
+import 'package:ell_tall_market/providers/location_provider.dart';
+import 'package:ell_tall_market/utils/address_utils.dart';
+import 'package:ell_tall_market/models/store_model.dart';
 import 'package:ell_tall_market/services/delivery_zone_pricing_service.dart';
 import 'package:ell_tall_market/services/delivery_company_service.dart';
 import 'package:ell_tall_market/services/store_wallet_service.dart';
@@ -203,27 +206,8 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
     return value;
   }
 
-  String _normalizeZoneValue(String? input) {
-    var value = (input ?? '').trim().toLowerCase();
-    value = value
-        .replaceAll('أ', 'ا')
-        .replaceAll('إ', 'ا')
-        .replaceAll('آ', 'ا')
-        .replaceAll('ى', 'ي')
-        .replaceAll('ؤ', 'و')
-        .replaceAll('ئ', 'ي')
-        .replaceAll('ة', 'ه')
-        .replaceAll('ـ', '')
-        .replaceFirst(RegExp(r'^محافظة\s+'), '')
-        .replaceFirst(RegExp(r'^مدينة\s+'), '')
-        .replaceFirst(RegExp(r'^مركز\s+'), '')
-        .replaceFirst(RegExp(r'^حي\s+'), '')
-        .replaceFirst(RegExp(r'^منطقة\s+'), '')
-        .replaceAll(RegExp(r'[\-–—_,،.]'), ' ')
-        .replaceAll(RegExp(r'\s+'), ' ')
-        .trim();
-    return value;
-  }
+  String _normalizeZoneValue(String? input) =>
+      AddressUtils.normalizeDeliveryArea(input);
 
   List<String> _zoneGovernorateOptions() {
     final map = <String, String>{};
@@ -384,136 +368,59 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
   }
 
   /// التحقق من جميع المتاجر في السلة ضد عنوان معين باستخدام PostGIS
-  /// يعيد قائمة بأسماء المتاجر التي خارج نطاق التوصيل
+  /// يعيد قائمة المتاجر التي لا تغطي عنوان التوصيل المحدد.
   Future<List<String>> _getStoresOutOfRange(
     CartProvider cartProvider,
     AddressModel? address,
   ) async {
-    if (address == null) {
-      return [];
-    }
+    if (address == null) return [];
 
-    final storesOutOfRange = <String>[];
-    final processedStores = <String>{};
-    final storeAdminCache = <String, Map<String, String?>>{};
-
-    final addressGov = _normalizeZoneValue(address.governorate);
-    final addressCity = _normalizeZoneValue(address.city);
-
-    AppLogger.info('📍 التحقق من التطابق حسب المحافظة + المدينة فقط');
-    AppLogger.info('  المحافظة: ${address.governorate}');
-    AppLogger.info('  المدينة: ${address.city}');
-
-    for (var item in cartProvider.cartItems) {
+    final storeNames = <String, String>{};
+    for (final item in cartProvider.cartItems) {
       final product = item['product'] as Map<String, dynamic>?;
       final store = product?['stores'] as Map<String, dynamic>?;
-
-      final storeId =
-          (store?['id'] ?? item['store_id'] ?? product?['store_id'])
-              ?.toString()
-              .trim() ??
-          '';
-      if (storeId.isEmpty || processedStores.contains(storeId)) continue;
-      processedStores.add(storeId);
-
-      var storeName = (store?['name']?.toString().trim().isNotEmpty ?? false)
-          ? store!['name'].toString().trim()
-          : 'متجر غير معروف';
-
-      String? rawStoreGov = store?['governorate']?.toString();
-      String? rawStoreCity = store?['city']?.toString();
-
-      // fallback: بعض العناصر لا تحتوي الحقول الإدارية داخل cart payload.
-      // في الوضع الصارم نجلبها مباشرة من stores حتى لا نُخرج المتجر خطأً.
-      if ((rawStoreGov == null || rawStoreGov.trim().isEmpty) ||
-          (rawStoreCity == null || rawStoreCity.trim().isEmpty)) {
-        if (!storeAdminCache.containsKey(storeId)) {
-          try {
-            final storeRow = await _supabase
-                .from('stores')
-                .select('name, governorate, city')
-                .eq('id', storeId)
-                .maybeSingle();
-
-            storeAdminCache[storeId] = {
-              'name': storeRow?['name']?.toString(),
-              'governorate': storeRow?['governorate']?.toString(),
-              'city': storeRow?['city']?.toString(),
-            };
-          } catch (e) {
-            AppLogger.warning(
-              '⚠️ فشل جلب المحافظة/المدينة للمتجر $storeId من جدول stores',
-              e,
-            );
-            storeAdminCache[storeId] = const {
-              'name': null,
-              'governorate': null,
-              'city': null,
-            };
-          }
-        }
-
-        final cached = storeAdminCache[storeId]!;
-        rawStoreGov = (rawStoreGov == null || rawStoreGov.trim().isEmpty)
-            ? cached['governorate']
-            : rawStoreGov;
-        rawStoreCity = (rawStoreCity == null || rawStoreCity.trim().isEmpty)
-            ? cached['city']
-            : rawStoreCity;
-
-        final cachedName = (cached['name'] ?? '').trim();
-        if (storeName == 'متجر غير معروف' && cachedName.isNotEmpty) {
-          storeName = cachedName;
-        }
-      }
-
-      final storeGov = _normalizeZoneValue(rawStoreGov);
-      final storeCity = _normalizeZoneValue(rawStoreCity);
-
-      // سياسة صارمة:
-      // 1) المحافظة + المدينة يجب أن تكون مكتملة لدى العميل والمتجر.
-      // 2) يجب أن تتطابق القيم حرفياً بعد التطبيع.
-      final clientDataIncomplete = addressGov.isEmpty || addressCity.isEmpty;
-      final storeDataIncomplete = storeGov.isEmpty || storeCity.isEmpty;
-      final governorateMismatch =
-          addressGov.isNotEmpty &&
-          storeGov.isNotEmpty &&
-          storeGov != addressGov;
-      final cityMismatch =
-          addressCity.isNotEmpty &&
-          storeCity.isNotEmpty &&
-          storeCity != addressCity;
-      final isOutOfRange =
-          clientDataIncomplete ||
-          storeDataIncomplete ||
-          governorateMismatch ||
-          cityMismatch;
-
-      if (isOutOfRange) {
-        if (clientDataIncomplete) {
-          AppLogger.warning(
-            '  ⚠️ بيانات عنوان العميل غير مكتملة (المحافظة/المدينة) - اعتبار خارج النطاق',
-          );
-        }
-        if (storeDataIncomplete) {
-          AppLogger.warning(
-            '  ⚠️ بيانات موقع المتجر غير مكتملة (المحافظة/المدينة) - اعتبار خارج النطاق',
-          );
-        }
-        AppLogger.warning(
-          '  ❌ المتجر "$storeName" خارج النطاق الإداري: '
-          'محافظة المتجر (${rawStoreGov ?? 'غير محددة'}) '
-          'مدينة المتجر (${rawStoreCity ?? 'غير محددة'}) '
-          '| محافظة العميل (${address.governorate ?? 'غير محددة'}) '
-          'مدينة العميل (${address.city})',
-        );
-        storesOutOfRange.add(storeName);
-      } else {
-        AppLogger.info('  ✅ المتجر "$storeName" مطابق للمحافظة والمدينة');
-      }
+      final storeId = (store?['id'] ?? item['store_id'] ?? product?['store_id'])
+          ?.toString();
+      if (storeId == null || storeId.isEmpty) continue;
+      storeNames[storeId] = store?['name']?.toString() ?? 'متجر غير معروف';
     }
+    if (storeNames.isEmpty) return [];
 
-    return storesOutOfRange;
+    final latitude = address.latitude;
+    final longitude = address.longitude;
+    if (latitude == null || longitude == null) return storeNames.values.toList();
+
+    try {
+      final rows = await _supabase
+          .from('stores')
+          .select('id, merchant_id, name, city, governorate, latitude, longitude, delivery_radius_km, created_at')
+          .inFilter('id', storeNames.keys.toList(growable: false));
+      final coveredStoreIds = <String>{};
+      for (final row in rows) {
+        final store = StoreModel.fromMap(row);
+        storeNames[store.id] = store.name;
+        if (AddressUtils.matchesDeliveryArea(
+              city: address.city,
+              governorate: address.governorate,
+              storeCity: store.city,
+              storeGovernorate: store.governorate,
+            ) &&
+            store.deliveryDistanceKmTo(
+              customerLatitude: latitude,
+              customerLongitude: longitude,
+              maxDistanceKm: StoreModel.defaultDeliverySearchRadiusKm,
+            ) != null) {
+          coveredStoreIds.add(store.id);
+        }
+      }
+      return [
+        for (final entry in storeNames.entries)
+          if (!coveredStoreIds.contains(entry.key)) entry.value,
+      ];
+    } catch (error) {
+      AppLogger.warning('تعذر تأكيد نطاق التوصيل للمتاجر في السلة', error);
+      return storeNames.values.toList();
+    }
   }
 
   Future<({List<String> closedStores, List<String> unavailableItems})?>
@@ -1240,23 +1147,17 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
 
       if (userId == null) return;
 
-      final response = await _supabase
-          .from('addresses')
-          .select()
-          .eq('client_id', userId)
-          .order('is_default', ascending: false);
+      final preferredAddressId =
+          context.read<LocationProvider>().deliveryAddress?.id;
+      final addresses = await AddressService.getSavedAddresses(userId);
 
       if (mounted) {
         setState(() {
-          _savedAddresses = (response as List)
-              .map((e) => AddressModel.fromMap(e))
-              .toList();
-
-          // اختيار العنوان الافتراضي تلقائياً
-          if (_savedAddresses.isNotEmpty) {
-            _selectedAddress = _savedAddresses.firstWhere(
-              (addr) => addr.isDefault,
-              orElse: () => _savedAddresses.first,
+          _savedAddresses = addresses;
+          if (addresses.isNotEmpty) {
+            _selectedAddress = addresses.firstWhere(
+              (address) => address.id == preferredAddressId,
+              orElse: () => addresses.first,
             );
           }
         });
@@ -1535,6 +1436,7 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
             setState(() {
               _selectedAddress = address;
             });
+            context.read<LocationProvider>().selectDeliveryAddress(address);
             _loadMatchedDeliveryCompanies();
             Navigator.pop(context);
           }
@@ -2013,6 +1915,7 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
         _selectedAddress = newAddress;
         _savedAddresses.insert(0, newAddress);
       });
+      context.read<LocationProvider>().selectDeliveryAddress(newAddress);
       _loadMatchedDeliveryCompanies();
 
       if (sheetContext.mounted) {

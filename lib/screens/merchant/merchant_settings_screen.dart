@@ -18,6 +18,7 @@ import 'package:ell_tall_market/widgets/address/address_form_section.dart';
 import 'package:ell_tall_market/core/logger.dart';
 import 'package:ell_tall_market/widgets/app_shimmer.dart';
 import 'package:ell_tall_market/utils/responsive_helper.dart';
+import 'package:ell_tall_market/utils/address_utils.dart';
 import 'package:ell_tall_market/services/delivery_zone_pricing_service.dart';
 import 'package:ell_tall_market/models/delivery_zone_pricing_model.dart';
 
@@ -89,8 +90,8 @@ class _MerchantSettingsScreenState extends State<MerchantSettingsScreen>
   String? _storeGovernorate;
   double? _storeLatitude;
   double? _storeLongitude;
-  _StoreAddressFields? _savedWarehouseAddress;
-  List<DeliveryZonePricingModel> _ownerZones = <DeliveryZonePricingModel>[];
+  _StoreAddressFields? _savedStoreAddress;
+  List<DeliveryZonePricingModel> _deliveryZones = <DeliveryZonePricingModel>[];
 
   List<Map<String, dynamic>> _branches = [];
   List<Map<String, dynamic>> _windows = [];
@@ -126,92 +127,90 @@ class _MerchantSettingsScreenState extends State<MerchantSettingsScreen>
     if (oldWidget.storeId != widget.storeId) _load();
   }
 
-  List<String> get _governorateOptions {
-    final values = _ownerZones
-        .map((z) => z.governorate.trim())
-        .where((v) => v.isNotEmpty)
-        .toSet()
-        .toList();
-    values.sort();
-    return values;
+  List<String> _zoneOptions(Iterable<String?> names) {
+    final options = <String, String>{};
+    for (final name in names) {
+      final label = name?.trim() ?? '';
+      final key = AddressUtils.normalizeDeliveryArea(label);
+      if (key.isNotEmpty) options.putIfAbsent(key, () => label);
+    }
+    return options.values.toList()..sort();
   }
 
-  List<String> get _cityOptions {
-    final gov = _governorateCtrl.text.trim();
-    if (gov.isEmpty) return const <String>[];
+  List<String> get _governorateOptions =>
+      _zoneOptions(_deliveryZones.map((zone) => zone.governorate));
 
-    final values = _ownerZones
-        .where((z) => z.governorate.trim() == gov)
-        .map((z) => (z.city ?? '').trim())
-        .where((v) => v.isNotEmpty)
-        .toSet()
-        .toList();
-    values.sort();
-    return values;
+  List<String> get _cityOptions {
+    final governorate = AddressUtils.normalizeDeliveryArea(
+      _governorateCtrl.text,
+    );
+    if (governorate.isEmpty) return const [];
+    return _zoneOptions(
+      _deliveryZones
+          .where(
+            (zone) =>
+                AddressUtils.normalizeDeliveryArea(zone.governorate) ==
+                governorate,
+          )
+          .map((zone) => zone.city),
+    );
   }
 
   List<String> get _areaOptions {
-    final gov = _governorateCtrl.text.trim();
-    final city = _cityCtrl.text.trim();
-    if (gov.isEmpty) return const <String>[];
+    final governorate = AddressUtils.normalizeDeliveryArea(
+      _governorateCtrl.text,
+    );
+    final city = AddressUtils.normalizeDeliveryArea(_cityCtrl.text);
+    if (governorate.isEmpty || city.isEmpty) return const [];
 
-    final values = _ownerZones
-        .where((z) {
-          if (z.governorate.trim() != gov) return false;
-          final zoneCity = (z.city ?? '').trim();
-          if (city.isEmpty) return zoneCity.isEmpty;
-          return zoneCity == city;
-        })
-        .map((z) => (z.area ?? '').trim())
-        .where((v) => v.isNotEmpty)
-        .toSet()
-        .toList();
-    values.sort();
-    return values;
+    return _zoneOptions(
+      _deliveryZones
+          .where(
+            (zone) =>
+                AddressUtils.normalizeDeliveryArea(zone.governorate) ==
+                    governorate &&
+                AddressUtils.normalizeDeliveryArea(zone.city) == city,
+          )
+          .map((zone) => zone.area),
+    );
   }
 
-  bool get _hasOwnerZoneOptions => _ownerZones.isNotEmpty;
+  void _useConfiguredZoneNames() {
+    void match(TextEditingController controller, List<String> options) {
+      final current = AddressUtils.normalizeDeliveryArea(controller.text);
+      if (current.isEmpty) return;
+      for (final option in options) {
+        if (AddressUtils.normalizeDeliveryArea(option) == current) {
+          controller.text = option;
+          return;
+        }
+      }
+    }
+
+    match(_governorateCtrl, _governorateOptions);
+    match(_cityCtrl, _cityOptions);
+    match(_areaCtrl, _areaOptions);
+    _storeGovernorate = _governorateCtrl.text.trim();
+    _storeCity = _cityCtrl.text.trim();
+  }
 
   void _handleGovernorateSelection(String governorate) {
     setState(() {
-      final selected = governorate.trim();
-      _governorateCtrl.text = selected;
-      _storeGovernorate = selected.isEmpty ? null : selected;
-
-      final validCities = _ownerZones
-          .where((z) => z.governorate.trim() == selected)
-          .map((z) => (z.city ?? '').trim())
-          .where((v) => v.isNotEmpty)
-          .toSet();
-
-      if (_cityCtrl.text.trim().isNotEmpty &&
-          !validCities.contains(_cityCtrl.text.trim())) {
+      final changed = _storeGovernorate != governorate;
+      _storeGovernorate = governorate;
+      if (changed || !_cityOptions.contains(_cityCtrl.text.trim())) {
         _cityCtrl.clear();
         _storeCity = null;
+        _areaCtrl.clear();
       }
-
-      _areaCtrl.clear();
     });
   }
 
   void _handleCitySelection(String city) {
     setState(() {
-      final selected = city.trim();
-      _cityCtrl.text = selected;
-      _storeCity = selected.isEmpty ? null : selected;
-
-      final validAreas = _ownerZones
-          .where(
-            (z) =>
-                z.governorate.trim() == _governorateCtrl.text.trim() &&
-                (z.city ?? '').trim() == selected,
-          )
-          .map((z) => (z.area ?? '').trim())
-          .where((v) => v.isNotEmpty)
-          .toSet();
-
-      if (_areaCtrl.text.trim().isNotEmpty &&
-          !validAreas.contains(_areaCtrl.text.trim())) {
+      final changed = _storeCity != city;
+      _storeCity = city;
+      if (changed || !_areaOptions.contains(_areaCtrl.text.trim())) {
         _areaCtrl.clear();
       }
     });
@@ -237,7 +236,7 @@ class _MerchantSettingsScreenState extends State<MerchantSettingsScreen>
         _branches = [];
         _sections = [];
         _windows = [];
-        _ownerZones = [];
+        _deliveryZones = [];
         _pendingLogoBytes = null;
         _pendingLogoFileName = null;
         _pendingCoverBytes = null;
@@ -270,11 +269,11 @@ class _MerchantSettingsScreenState extends State<MerchantSettingsScreen>
         else
           StoreService.getStoreCoverUrl(store.id),
         StoreService.getStoreBranches(store.id),
+        DeliveryZonePricingService.getActiveZones(),
         if (food) ...[
           StoreService.getStorePaymentMethods(store.id),
           StoreService.getStoreOrderWindows(store.id),
           StoreService.getStoreSections(store.id),
-          DeliveryZonePricingService.getActiveZones(),
         ],
       ]);
 
@@ -298,19 +297,17 @@ class _MerchantSettingsScreenState extends State<MerchantSettingsScreen>
       }
       _storeLatitude = store.latitude;
       _storeLongitude = store.longitude;
-      _deliveryRadiusCtrl.text = food
-          ? store.deliveryRadiusKm.toStringAsFixed(0)
-          : store.deliveryRadiusKm.toString();
-      _deliveryFeeCtrl.text = food
-          ? store.deliveryFee.toStringAsFixed(0)
-          : store.deliveryFee.toString();
-      _minOrderCtrl.text = food
-          ? store.minOrder.toStringAsFixed(0)
-          : store.minOrder.toString();
-      _deliveryTimeCtrl.text = store.deliveryTime.toString();
-      _isOpen = store.isOpen;
-      _deliveryMode = store.deliveryMode;
-      _savedWarehouseAddress = food ? null : _currentStoreAddress;
+      if (food) {
+        _deliveryRadiusCtrl.text = store.deliveryRadiusKm.toStringAsFixed(0);
+        _deliveryFeeCtrl.text = store.deliveryFee.toStringAsFixed(0);
+        _minOrderCtrl.text = store.minOrder.toStringAsFixed(0);
+        _deliveryTimeCtrl.text = store.deliveryTime.toString();
+        _isOpen = store.isOpen;
+        _deliveryMode = store.deliveryMode;
+      }
+      _deliveryZones = results[2] as List<DeliveryZonePricingModel>;
+      _useConfiguredZoneNames();
+      _savedStoreAddress = _currentStoreAddress;
 
       setState(() {
         _scope = scope;
@@ -324,12 +321,11 @@ class _MerchantSettingsScreenState extends State<MerchantSettingsScreen>
             : _pageSize;
         _branchesVisible = math.min(selectedCount, branches.length);
         if (food) {
-          final payments = results[2] as List<Map<String, dynamic>>;
+          final payments = results[3] as List<Map<String, dynamic>>;
           _windows = _normalizeWindows(
-            results[3] as List<Map<String, dynamic>>,
+            results[4] as List<Map<String, dynamic>>,
           );
-          _sections = results[4] as List<Map<String, dynamic>>;
-          _ownerZones = results[5] as List<DeliveryZonePricingModel>;
+          _sections = results[5] as List<Map<String, dynamic>>;
           _sectionsVisible = math.min(_pageSize, _sections.length);
           for (final method in _paymentActive.keys.toList()) {
             _paymentActive[method] = payments.any(
@@ -600,13 +596,7 @@ class _MerchantSettingsScreenState extends State<MerchantSettingsScreen>
     final description = _descCtrl.text.trim();
     final phone = _phoneCtrl.text.trim();
     final contact = _currentStoreAddress;
-    final addressChanged = contact != _savedWarehouseAddress;
-    if (addressChanged &&
-        !(_addressFormKey.currentState?.validate() ??
-            _isAddressFieldsValid())) {
-      _showErrorSnackBar('يرجى إكمال المحافظة والمدينة والشارع لحفظ العنوان');
-      return;
-    }
+    final addressChanged = contact != _savedStoreAddress;
     final address = [
       contact.governorate,
       contact.city,
@@ -620,41 +610,8 @@ class _MerchantSettingsScreenState extends State<MerchantSettingsScreen>
         latitude != null &&
         longitude != null &&
         (latitude != store.latitude || longitude != store.longitude);
-    final deliveryMode = _deliveryMode;
-    final ownDelivery = _isStoreDelivery;
-    final radiusText = _deliveryRadiusCtrl.text.trim();
-    final feeText = _deliveryFeeCtrl.text.trim();
-    final minOrderText = _minOrderCtrl.text.trim();
-    final timeText = _deliveryTimeCtrl.text.trim();
-    final radius = radiusText.isEmpty ? 7.0 : double.tryParse(radiusText);
-    final fee = feeText.isEmpty ? store.deliveryFee : double.tryParse(feeText);
-    final minOrder = minOrderText.isEmpty
-        ? store.minOrder
-        : double.tryParse(minOrderText);
-    final deliveryTime = timeText.isEmpty
-        ? store.deliveryTime
-        : int.tryParse(timeText);
-    if (minOrder != store.minOrder &&
-        (minOrder == null || !minOrder.isFinite || minOrder < 0)) {
-      _showErrorSnackBar('يرجى إدخال حد أدنى صحيح للطلب');
-      return;
-    }
-    final deliveryChanged =
-        deliveryMode != store.deliveryMode ||
-        radius != store.deliveryRadiusKm ||
-        fee != store.deliveryFee ||
-        deliveryTime != store.deliveryTime;
-    if (ownDelivery &&
-        deliveryChanged &&
-        (radius == null ||
-            !radius.isFinite ||
-            radius <= 0 ||
-            fee == null ||
-            !fee.isFinite ||
-            fee < 0 ||
-            deliveryTime == null ||
-            deliveryTime <= 0)) {
-      _showErrorSnackBar('يرجى إدخال نطاق ورسوم ووقت توصيل صحيحة');
+    if ((addressChanged || locationChanged) && !_validateStoreAddress()) {
+      _showErrorSnackBar('اختر المحافظة والمدينة من قوائم التوصيل وأكمل العنوان');
       return;
     }
     FocusScope.of(context).unfocus();
@@ -675,20 +632,11 @@ class _MerchantSettingsScreenState extends State<MerchantSettingsScreen>
         address: addressChanged ? address : null,
         latitude: locationChanged ? latitude : null,
         longitude: locationChanged ? longitude : null,
-        deliveryMode: deliveryMode != store.deliveryMode ? deliveryMode : null,
-        minOrder: minOrder != store.minOrder ? minOrder : null,
-        deliveryRadiusKm: ownDelivery && radius != store.deliveryRadiusKm
-            ? radius
-            : null,
-        deliveryFee: ownDelivery && fee != store.deliveryFee ? fee : null,
-        deliveryTime: ownDelivery && deliveryTime != store.deliveryTime
-            ? deliveryTime
-            : null,
         imageUrl: uploads.logoUrl,
         coverUrl: uploads.coverUrl,
       );
       if (!_canEdit(scope)) return;
-      _savedWarehouseAddress = contact;
+      _savedStoreAddress = contact;
       _finishStoreSave(updated, uploads);
     } catch (error) {
       if (_canEdit(scope)) _showErrorSnackBar('فشل الحفظ: $error');
@@ -725,28 +673,29 @@ class _MerchantSettingsScreenState extends State<MerchantSettingsScreen>
 
   Future<void> _save() async {
     final scope = _scope;
-    if (scope == null || !_canEdit(scope) || _saving) return;
+    final store = _store;
+    if (scope == null || store == null || !_canEdit(scope) || _saving) return;
     final mp = context.read<MerchantProvider>();
     final merchantId = scope.store.merchantId;
 
-    // ✅ التحقق من فورم العنوان (Best practices: Form + TextFormField validators)
-    final addressFormState = _addressFormKey.currentState;
-    final addressValid =
-        addressFormState?.validate() ?? _isAddressFieldsValid();
-    if (!addressValid) {
+    final contact = _currentStoreAddress;
+    final addressChanged = contact != _savedStoreAddress;
+    final locationChanged =
+        _storeLatitude != store.latitude || _storeLongitude != store.longitude;
+    if ((addressChanged || locationChanged) && !_validateStoreAddress()) {
       _showValidationError(
-        'من فضلك أكمل بيانات العنوان المطلوبة قبل الحفظ',
+        'اختر المحافظة والمدينة من قوائم التوصيل وأكمل العنوان',
         0,
         null,
       );
       return;
     }
 
-    final streetText = _streetCtrl.text.trim();
-    final landmarkText = _landmarkCtrl.text.trim();
-    final areaText = _areaCtrl.text.trim();
-    final cityText = _cityCtrl.text.trim();
-    final governorateText = _governorateCtrl.text.trim();
+    final streetText = contact.street;
+    final landmarkText = contact.landmark;
+    final areaText = contact.area;
+    final cityText = contact.city;
+    final governorateText = contact.governorate;
 
     _storeCity = cityText.isEmpty ? null : cityText;
     _storeGovernorate = governorateText.isEmpty ? null : governorateText;
@@ -791,14 +740,14 @@ class _MerchantSettingsScreenState extends State<MerchantSettingsScreen>
         name: _nameCtrl.text.trim(),
         description: _descCtrl.text.trim(),
         phone: _phoneCtrl.text.trim().isEmpty ? null : _phoneCtrl.text.trim(),
-        governorate: governorateText.isEmpty ? null : governorateText,
-        city: cityText.isEmpty ? null : cityText,
-        area: areaText.isEmpty ? null : areaText,
-        street: streetText,
-        landmark: landmarkText.isEmpty ? null : landmarkText,
-        address: addressText,
-        latitude: _storeLatitude,
-        longitude: _storeLongitude,
+        governorate: addressChanged ? governorateText : null,
+        city: addressChanged ? cityText : null,
+        area: addressChanged ? areaText : null,
+        street: addressChanged ? streetText : null,
+        landmark: addressChanged ? landmarkText : null,
+        address: addressChanged ? addressText : null,
+        latitude: locationChanged ? _storeLatitude : null,
+        longitude: locationChanged ? _storeLongitude : null,
         deliveryRadiusKm: deliveryRadius,
         deliveryTime: deliveryTime,
         isOpen: _isOpen,
@@ -812,7 +761,7 @@ class _MerchantSettingsScreenState extends State<MerchantSettingsScreen>
       final merchantUpdateFuture = MerchantService.updateMerchant(
         merchantId: merchantId,
         storeName: _nameCtrl.text.trim(),
-        address: addressText,
+        address: addressChanged ? addressText : null,
         storeDescription: _descCtrl.text.trim(),
       );
 
@@ -833,7 +782,10 @@ class _MerchantSettingsScreenState extends State<MerchantSettingsScreen>
 
       // تحديث بيانات التاجر في الـ Provider عشان التغييرات تظهر فوراً
       await mp.fetchMerchantById(merchantId);
-      if (_canEdit(scope)) _finishStoreSave(updated, uploads);
+      if (_canEdit(scope)) {
+        _savedStoreAddress = contact;
+        _finishStoreSave(updated, uploads);
+      }
     } catch (e) {
       if (_canEdit(scope)) {
         _showErrorSnackBar('فشل الحفظ: $e');
@@ -1016,9 +968,6 @@ class _MerchantSettingsScreenState extends State<MerchantSettingsScreen>
                       child: _card(_buildStoreContactFields()),
                     ),
                     const SizedBox(height: 16),
-                    _sectionTitle('إعدادات التوصيل'),
-                    _buildDeliverySettingsCard(),
-                    const SizedBox(height: 16),
                     FilledButton.icon(
                       onPressed: _saving ? null : _saveGeneralStoreInfo,
                       icon: _saving
@@ -1154,9 +1103,10 @@ class _MerchantSettingsScreenState extends State<MerchantSettingsScreen>
       },
       onGovernorateChanged: _handleGovernorateSelection,
       onCityChanged: _handleCitySelection,
-      governorateOptions: _hasOwnerZoneOptions ? _governorateOptions : null,
-      cityOptions: _hasOwnerZoneOptions ? _cityOptions : null,
-      areaOptions: _hasOwnerZoneOptions ? _areaOptions : null,
+      governorateOptions: _governorateOptions,
+      cityOptions: _cityOptions,
+      areaOptions: _areaOptions,
+      allowUnlistedZoneValues: false,
       summaryCity: _storeCity,
       summaryGovernorate: _storeGovernorate,
       updateLocationProvider: false,
@@ -2687,10 +2637,14 @@ class _MerchantSettingsScreenState extends State<MerchantSettingsScreen>
     return sorted.map((e) => e.value).toList();
   }
 
-  bool _isAddressFieldsValid() {
-    return _governorateCtrl.text.trim().isNotEmpty &&
-        _cityCtrl.text.trim().isNotEmpty &&
-        _streetCtrl.text.trim().isNotEmpty;
+  bool _validateStoreAddress() {
+    final formValid = _addressFormKey.currentState?.validate() ?? true;
+    final address = _currentStoreAddress;
+    return formValid &&
+        _governorateOptions.contains(address.governorate) &&
+        _cityOptions.contains(address.city) &&
+        (address.area.isEmpty || _areaOptions.contains(address.area)) &&
+        address.street.isNotEmpty;
   }
 
   // ===== Helpers =====

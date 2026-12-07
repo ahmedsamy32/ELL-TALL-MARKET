@@ -20,10 +20,17 @@ class NotificationsScreen extends StatefulWidget {
 class _NotificationsScreenState extends State<NotificationsScreen> {
   bool _isSelectionMode = false;
   final Set<String> _selectedIds = {};
+
+  String get _effectiveRole =>
+      context.read<SupabaseProvider>().currentProfile?.role.value ??
+      widget.targetRole ??
+      'client';
+
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
       final authProvider = Provider.of<SupabaseProvider>(
         context,
         listen: false,
@@ -34,7 +41,7 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
         Provider.of<NotificationProvider>(
           context,
           listen: false,
-        ).loadUserNotifications(userId);
+        ).loadUserNotifications(userId, targetRole: _effectiveRole);
       }
     });
   }
@@ -46,10 +53,10 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
     final userId = authProvider.currentUser?.id;
 
     final unreadCount = notificationProvider.getUnreadCountForRole(
-      widget.targetRole,
+      _effectiveRole,
     );
     final notifications = notificationProvider.getNotificationsForRole(
-      widget.targetRole,
+      _effectiveRole,
     );
 
     return Scaffold(
@@ -199,7 +206,7 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
       return AppShimmer.list(context);
     }
 
-    final notifications = provider.getNotificationsForRole(widget.targetRole);
+    final notifications = provider.getNotificationsForRole(_effectiveRole);
 
     if (provider.error != null) {
       return Center(
@@ -223,7 +230,7 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
               const SizedBox(height: 24),
               ElevatedButton.icon(
                 onPressed: () {
-                  provider.loadUserNotifications(userId);
+                  provider.loadUserNotifications(userId, targetRole: _effectiveRole);
                 },
                 icon: const Icon(Icons.refresh_rounded),
                 label: const Text('إعادة المحاولة'),
@@ -263,7 +270,7 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
 
     return RefreshIndicator(
       onRefresh: () async {
-        await provider.loadUserNotifications(userId);
+        await provider.loadUserNotifications(userId, targetRole: _effectiveRole);
       },
       child: ListView.builder(
         padding: const EdgeInsets.all(8),
@@ -443,16 +450,8 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
   }
 
   void _handleNotificationTap(NotificationModel notification) {
-    final data = Map<String, dynamic>.from(notification.data ?? {});
-    data.putIfAbsent('target_role', () => notification.targetRole);
-    if (!data.containsKey('type') && notification.type != null) {
-      data['type'] = notification.type!.value;
-    }
-
-    debugPrint('📬 Tapped Notification: ${notification.title}');
-    debugPrint('📊 Notification Type: ${notification.type}');
-    debugPrint('📦 Notification Data: $data');
-
-    NotificationServiceEnhanced.instance.handleNotificationAction(data);
+    NotificationServiceEnhanced.instance.handleNotificationAction(
+      notification.actionData,
+    );
   }
 }

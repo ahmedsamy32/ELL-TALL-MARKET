@@ -3,6 +3,7 @@
 library;
 
 import 'package:intl/intl.dart';
+import 'package:geolocator/geolocator.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 /// Base mixin for common model functionality (if not imported from user_model.dart)
@@ -27,6 +28,8 @@ mixin BaseModelMixin {
 /// Store model matching the actual Supabase stores table schema
 /// Following the official Supabase Dart documentation: https://supabase.com/docs/reference/dart/installing
 class StoreModel with BaseModelMixin {
+  static const double defaultDeliverySearchRadiusKm = 15;
+
   static const String tableName = 'stores';
   static const String schema = 'public';
 
@@ -277,6 +280,7 @@ class StoreModel with BaseModelMixin {
     double? deliveryFee,
     double? minOrder,
     double? rating,
+    String? fulfillmentType,
     bool? isAcceptingOrders,
     String? deliveryMode,
     double? deliveryRadiusKm,
@@ -308,7 +312,7 @@ class StoreModel with BaseModelMixin {
       isOpen: isOpen ?? this.isOpen,
       deliveryFee: deliveryFee ?? this.deliveryFee,
       minOrder: minOrder ?? this.minOrder,
-      fulfillmentType: fulfillmentType,
+      fulfillmentType: fulfillmentType ?? this.fulfillmentType,
       isAcceptingOrders: isAcceptingOrders ?? this.isAcceptingOrders,
       deliveryMode: deliveryMode ?? this.deliveryMode,
       deliveryRadiusKm: deliveryRadiusKm ?? this.deliveryRadiusKm,
@@ -336,6 +340,29 @@ class StoreModel with BaseModelMixin {
   bool get hasCover => coverUrl != null && coverUrl!.isNotEmpty;
   bool get isRestaurant => fulfillmentType == 'restaurant';
   bool get isWarehouseSupplier => fulfillmentType == 'fbs';
+  bool get canAcceptOrders =>
+      isActive && isOpen && (!isRestaurant || isAcceptingOrders);
+
+  double? deliveryDistanceKmTo({
+    required double customerLatitude,
+    required double customerLongitude,
+    required double maxDistanceKm,
+  }) {
+    final storeLatitude = latitude;
+    final storeLongitude = longitude;
+    if (storeLatitude == null || storeLongitude == null) return null;
+
+    final distance =
+        Geolocator.distanceBetween(
+          customerLatitude,
+          customerLongitude,
+          storeLatitude,
+          storeLongitude,
+        ) /
+        1000;
+    final radius = deliveryRadiusKm > 0 ? deliveryRadiusKm : maxDistanceKm;
+    return distance <= radius && distance <= maxDistanceKm ? distance : null;
+  }
 
   bool get deliversOwnOrders => deliveryMode == 'store';
   bool get usesPlatformDelivery => deliveryMode == 'app';
@@ -350,6 +377,7 @@ class StoreModel with BaseModelMixin {
     if (parts.isNotEmpty) return parts.join('، ');
     return 'عنوان غير محدد';
   }
+
   String get displayImageUrl => hasImage ? imageUrl! : '';
   String get displayCoverUrl => hasCover ? coverUrl! : '';
   String get ratingDisplay =>

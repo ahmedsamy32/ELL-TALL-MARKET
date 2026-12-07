@@ -112,12 +112,16 @@ class ProductService {
 
   /// Returns active offers, with the cheapest available offer first.
   static Future<List<ProductModel>> getMarketplaceOffers(
-    ProductModel product,
-  ) async {
+    ProductModel product, {
+    List<String>? allowedStoreIds,
+  }) async {
+    if (allowedStoreIds != null && !allowedStoreIds.contains(product.storeId)) {
+      return [];
+    }
     final source = product.fulfillmentType == null
         ? await getProductById(product.id) ?? product
         : product;
-    final offers = await _findMarketplaceOffers([source], null);
+    final offers = await _findMarketplaceOffers([source], allowedStoreIds);
     return _groupOffers(offers.seeds, offers.products).single
       ..sort(_compareOffers);
   }

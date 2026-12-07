@@ -1,5 +1,7 @@
 import 'dart:async';
 
+import 'dart:convert';
+
 // Flutter Core
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
@@ -32,6 +34,7 @@ import 'utils/navigation_service.dart';
 import 'services/network_manager.dart';
 import 'services/auth_deep_link_handler.dart';
 import 'services/notification_service.dart';
+import 'models/notification_delivery.dart';
 
 // Providers
 import 'providers/locale_provider.dart';
@@ -115,12 +118,17 @@ Future<void> _firebaseMessagingBackgroundHandler(RemoteMessage message) async {
           icon: '@mipmap/ic_launcher',
         );
         const details = NotificationDetails(android: androidDetails);
-        final notifId = (message.messageId ?? DateTime.now().millisecondsSinceEpoch.toString()).hashCode & 0x7FFFFFFF;
+        final notificationId = NotificationDelivery.identifier(
+          message.data,
+          messageId: message.messageId,
+        );
+        if (notificationId == null) return;
         await localNotifications.show(
-          id: notifId,
+          id: NotificationDelivery.localId(notificationId),
           title: title,
           body: body,
           notificationDetails: details,
+          payload: jsonEncode({...message.data, 'notification_id': notificationId}),
         );
       }
     }

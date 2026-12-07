@@ -1,5 +1,6 @@
 import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/foundation.dart';
 import 'package:provider/provider.dart';
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/services.dart';
@@ -56,6 +57,28 @@ class HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
   late AnimationController _animationController;
   int _bannerCount = 0;
   bool _isRefreshing = false;
+  late final LocationProvider _locationProvider;
+  late final StoreProvider _storeProvider;
+  (String?, bool, double?, double?)? _loadedLocation;
+  Set<String> _catalogStoreIds = {};
+  int _areaRequest = 0;
+  bool _loadingArea = true;
+  bool _loadingSavedAddress = false;
+
+  (String?, bool, double?, double?) get _locationKey {
+    final address = _locationProvider.deliveryAddress;
+    return (
+      address?.id,
+      _locationProvider.usesDeviceForDelivery,
+      address == null ? _locationProvider.latitude : address.latitude,
+      address == null ? _locationProvider.longitude : address.longitude,
+    );
+  }
+
+  bool get _hasDiscoveryLocation => _locationProvider.hasDeliveryLocation;
+
+  bool get _isCityPreview =>
+      _locationProvider.requiresDeliveryAddressConfirmation;
 
   // ── عروض اليوم (متاجر لديها كوبونات فعّالة) ──
   Map<String, CouponModel> _storeCouponDeals = {};
@@ -69,6 +92,8 @@ class HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
       vsync: this,
     );
     _startBannerAutoSlide();
+    _locationProvider = context.read<LocationProvider>();
+    _storeProvider = context.read<StoreProvider>();
 
     // جلب البيانات مباشرة في initState
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -136,6 +161,8 @@ class HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
 
   @override
   void dispose() {
+    _locationProvider.removeListener(_handleLocationChanged);
+    _storeProvider.removeListener(_handleNearbyStoresChanged);
     _bannerTimer?.cancel();
     _bannerController.dispose();
     _searchController.dispose();
@@ -173,6 +200,9 @@ class HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
         context,
         listen: false,
       );
+
+      _locationProvider.addListener(_handleLocationChanged);
+      _storeProvider.addListener(_handleNearbyStoresChanged);
 
       // جلب البانرات فقط (لا تعتمد على الموقع)
       storeProvider.ensureRealtimeSubscription();
@@ -216,7 +246,7 @@ class HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
     if (!mounted) return;
 
     if (gotLocation) {
-      await _loadNearbyStores();
+      _locationProvider.selectDeliveryAddress(null);
     } else {
       // إذا فشل وكانت خدمة الموقع مغلقة، نفتح إعدادات الموقع للمستخدم
       if (LocationUiText.isServiceOff(locationProvider)) {
@@ -224,7 +254,7 @@ class HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
         if (!mounted) return;
         final retried = await locationProvider.getCurrentLocation();
         if (retried && mounted) {
-          await _loadNearbyStores();
+          _locationProvider.selectDeliveryAddress(null);
           return;
         }
       }
@@ -244,126 +274,72 @@ class HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
     }
   }
 
-  /// جلب المتاجر القريبة من موقع المستخدم
+  void _handleLocationChanged() {
+    if (_loadingSavedAddress || _locationKey == _loadedLocation) return;
+    unawaited(_loadNearbyStores());
+  }
+
+  void _handleNearbyStoresChanged() {
+    if (!mounted ||
+        _loadingArea ||
+        _storeProvider.isLoading ||
+        !_hasDiscoveryLocation) {
+      return;
+    }
+    final ids = _storesAcceptingOrders();
+    if (!setEquals(ids, _catalogStoreIds)) unawaited(_loadCatalog(ids));
+  }
+
+  Set<String> _storesAcceptingOrders() => {
+    for (final store in _storeProvider.nearbyStores)
+      if (store.canAcceptOrders) store.id,
+  };
+
+  Future<void> _loadCatalog(Set<String> storeIds) async {
+    _catalogStoreIds = storeIds;
+    final productProvider = context.read<ProductProvider>();
+    final categoryProvider = context.read<CategoryProvider>();
+    await Future.wait([
+      productProvider.fetchProducts(
+        allowedStoreIds: storeIds.toList(growable: false),
+        marketplace: true,
+      ),
+      categoryProvider.applyAvailabilityScope(
+        allowedStoreIds: storeIds.toList(growable: false),
+      ),
+    ]);
+  }
+
   Future<void> _loadNearbyStores() async {
-    final locationProvider = Provider.of<LocationProvider>(
-      context,
-      listen: false,
-    );
-    final storeProvider = Provider.of<StoreProvider>(context, listen: false);
-    final productProvider = Provider.of<ProductProvider>(
-      context,
-      listen: false,
-    );
-    final categoryProvider = Provider.of<CategoryProvider>(
-      context,
-      listen: false,
-    );
+    final request = ++_areaRequest;
+    final categoryProvider = context.read<CategoryProvider>();
+    setState(() => _loadingArea = true);
 
-    if (!_isLoadingDeals) {
-      if (!mounted) return;
-      setState(() => _isLoadingDeals = true);
-    }
+    _loadingSavedAddress = true;
+    await _locationProvider.resolveDefaultDeliveryAddress();
+    _loadingSavedAddress = false;
+    if (!mounted || request != _areaRequest) return;
 
-    bool loadedStores = false;
+    _loadedLocation = _locationKey;
+    try {
+      await _storeProvider.fetchStoresForDeliveryLocation(_locationProvider);
+      if (!mounted || request != _areaRequest) return;
 
-    // المرحلة 2: التحقق أولاً إذا كان العميل مسجل دخول ولديه عنوان محفوظ
-    final authUser = Supabase.instance.client.auth.currentUser;
-    if (authUser != null) {
-      try {
-        final addressRes = await Supabase.instance.client
-            .from('addresses')
-            .select()
-            .eq('client_id', authUser.id)
-            .order('is_default', ascending: false)
-            .order('created_at', ascending: false)
-            .limit(1);
+      await categoryProvider.fetchCategories();
+      if (!mounted || request != _areaRequest) return;
 
-        if (addressRes.isNotEmpty) {
-          final defaultAddress = Map<String, dynamic>.from(addressRes.first);
-          final city = (defaultAddress['city'] as String? ?? '').trim();
-          final governorate = (defaultAddress['governorate'] as String? ?? '')
-              .trim();
-          final area = (defaultAddress['area'] as String? ?? '').trim();
-          final lat = (defaultAddress['latitude'] as num?)?.toDouble();
-          final lng = (defaultAddress['longitude'] as num?)?.toDouble();
+      await _loadCatalog(_hasDiscoveryLocation ? _storesAcceptingOrders() : {});
+      if (!mounted || request != _areaRequest) return;
 
-          if (city.isNotEmpty || (lat != null && lng != null)) {
-            debugPrint(
-              '📍 استخدام العنوان المسجل للعميل (المرحلة 2): $city - $governorate',
-            );
-            await storeProvider.fetchStoresByAddress(
-              city: city,
-              governorate: governorate.isNotEmpty ? governorate : null,
-              area: area.isNotEmpty ? area : null,
-              latitude: lat,
-              longitude: lng,
-              maxDistanceKm: 15,
-            );
-            loadedStores = true;
-          }
-        }
-      } catch (e) {
-        debugPrint('Note: Error checking saved addresses: $e');
+      if (_catalogStoreIds.isNotEmpty) {
+        await _loadTodayDeals();
+      } else {
+        _storeCouponDeals = {};
       }
-    }
-
-    // المرحلة 1: إذا لم يكن هناك عنوان مسجل بعد — نعتمد على إحداثيات GPS الحالية للجهاز
-    if (!loadedStores) {
-      if (!locationProvider.hasLocation) {
-        final gotLocation = await locationProvider.getCurrentLocation();
-        debugPrint(
-          '📍 محاولة الحصول على الموقع عبر GPS (المرحلة 1): $gotLocation',
-        );
-      }
-
-      if (!mounted) return;
-
-      if (locationProvider.hasLocation) {
-        debugPrint(
-          '📍 الموقع عبر GPS: ${locationProvider.latitude}, ${locationProvider.longitude}',
-        );
-        await storeProvider.fetchNearbyStores(
-          latitude: locationProvider.latitude!,
-          longitude: locationProvider.longitude!,
-          maxDistanceKm: 15,
-        );
-        loadedStores = true;
-      }
-    }
-
-    if (!mounted) return;
-
-    if (loadedStores && storeProvider.nearbyStores.isNotEmpty) {
-      debugPrint(
-        '🏪 المتاجر المتاحة في النطاق: ${storeProvider.nearbyStores.length}',
-      );
-      debugPrint('🏪 المتاجر المميزة: ${storeProvider.featuredStores.length}');
-
-      final allowedStoreIds = storeProvider.nearbyStores
-          .map((s) => s.id)
-          .toList(growable: false);
-
-      // تحميل الأقسام والمنتجات المتاحة في هذه المتاجر فقط
-      await Future.wait([
-        categoryProvider.fetchCategories(),
-        productProvider.fetchProducts(
-          allowedStoreIds: allowedStoreIds,
-          marketplace: true,
-        ),
-      ]);
-
-      await categoryProvider.applyAvailabilityScope(
-        allowedStoreIds: allowedStoreIds,
-      );
-
-      _loadTodayDeals();
-    } else {
-      debugPrint('⚠️ لا توجد متاجر تغطي هذه المنطقة حالياً');
-      productProvider.clearProducts();
-      await categoryProvider.applyAvailabilityScope(allowedStoreIds: const []);
-      if (mounted) {
-        setState(() => _isLoadingDeals = false);
+    } finally {
+      if (mounted && request == _areaRequest) {
+        setState(() => _loadingArea = false);
+        _handleNearbyStoresChanged();
       }
     }
   }
@@ -411,9 +387,6 @@ class HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
     ]);
 
     storeProvider.ensureRealtimeSubscription();
-
-    // تحديث عروض اليوم
-    _loadTodayDeals();
 
     // تحميل المفضلة والسلة إذا كان المستخدم مسجل دخول
     if (authProvider.isLoggedIn && authProvider.currentUser != null) {
@@ -520,17 +493,14 @@ class HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
 
           if (!mounted) return;
 
-          if (product != null) {
-            Navigator.pushNamed(
-              context,
-              AppRoutes.productDetail,
-              arguments: product,
-            );
+          if (product != null &&
+              product.isActive &&
+              _catalogStoreIds.contains(product.storeId)) {
+            _navigateToProductDetail(product);
           } else {
             ScaffoldMessenger.of(context).showSnackBar(
               const SnackBar(
-                content: Text('عذراً، المنتج غير موجود'),
-                duration: Duration(seconds: 2),
+                content: Text('هذا المنتج غير متاح في نطاق التوصيل الحالي'),
               ),
             );
           }
@@ -610,13 +580,14 @@ class HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
         color: colorScheme.surface,
         child: Consumer2<LocationProvider, StoreProvider>(
           builder: (context, locationProvider, storeProvider, _) {
-            final hasLocation = locationProvider.hasLocation;
+            final hasLocation = _hasDiscoveryLocation;
             final noStoresInArea =
                 hasLocation &&
+                !_loadingArea &&
                 !storeProvider.isLoading &&
                 storeProvider.nearbyStores.isEmpty;
 
-            final showLocationRequired = !hasLocation;
+            final showLocationRequired = !hasLocation && !_loadingArea;
 
             // التحقق: هل البيانات الأساسية لسه بتحمّل بعد تحديد الموقع؟
             final productProvider = Provider.of<ProductProvider>(context);
@@ -681,7 +652,7 @@ class HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
                         );
                       },
                     )
-                  : (_isRefreshing || isInitialLoading)
+                  : (_isRefreshing || _loadingArea || isInitialLoading)
                   ? Align(
                       alignment: Alignment.topCenter,
                       child: ConstrainedBox(
@@ -855,7 +826,7 @@ class HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
   Widget _buildNoStoresInAreaMessage() {
     return _buildCenteredStateMessage(
       icon: Icons.storefront_outlined,
-      title: 'لا يوجد متاجر متاحة في منطقتك حالياً',
+      title: _storeProvider.error ?? 'لا يوجد متاجر متاحة في منطقتك حالياً',
       message: 'حاول مرة أخرى لاحقاً أو حدّث موقعك.',
       actions: [
         FilledButton.icon(
@@ -1146,7 +1117,16 @@ class HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
   Widget _buildLocationRequiredBanner() {
     return Consumer<LocationProvider>(
       builder: (context, locationProvider, _) {
-        if (locationProvider.hasLocation) {
+        if (_isCityPreview) {
+          return const ListTile(
+            leading: Icon(Icons.location_on_outlined),
+            title: Text('معاينة المتاجر القريبة'),
+            subtitle: Text(
+              'اختر عنوان توصيل كامل لتأكيد التغطية قبل الطلب.',
+            ),
+          );
+        }
+        if (_hasDiscoveryLocation) {
           return const SizedBox.shrink();
         }
 
@@ -1567,8 +1547,12 @@ class HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
         final now = DateTime.now();
         final newProducts = productProvider.marketplaceProducts
             .where((product) {
+              if (!product.isAvailable ||
+                  !_catalogStoreIds.contains(product.storeId)) {
+                return false;
+              }
               final listedAt = product.marketplaceListedAt ?? product.createdAt;
-              return now.difference(listedAt).inDays <= 7;
+              return !listedAt.isBefore(now.subtract(const Duration(days: 7)));
             })
             .take(10)
             .toList();
@@ -1974,12 +1958,9 @@ class HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
 
   // ─── قسم عروض اليوم — متاجر لديها كوبونات فعّالة ───
   Widget _buildTodayDeals() {
-    // لا نعرض القسم قبل تحديد الموقع
-    final locationProvider = Provider.of<LocationProvider>(
-      context,
-      listen: false,
-    );
-    if (!locationProvider.hasLocation) return const SizedBox.shrink();
+    if (!_hasDiscoveryLocation || _isCityPreview) {
+      return const SizedBox.shrink();
+    }
 
     // لا شيء للعرض
     if (_storeCouponDeals.isEmpty) {
@@ -1990,7 +1971,7 @@ class HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
     final storeProvider = Provider.of<StoreProvider>(context, listen: false);
 
     // بناء القائمة الفعلية — فقط المتاجر القريبة من المستخدم
-    final nearbyIds = storeProvider.nearbyStores.map((s) => s.id).toSet();
+    final nearbyIds = _storesAcceptingOrders();
     final dealItems = _storeCouponDeals.entries
         .where((entry) => nearbyIds.contains(entry.key))
         .map((entry) {
@@ -2321,7 +2302,7 @@ class HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
     return Consumer<LocationProvider>(
       builder: (context, locationProvider, _) {
         // لا نعرض المتاجر قبل تحديد الموقع لتجنب ظهور كل المتاجر ثم اختفائها.
-        if (!locationProvider.hasLocation) {
+        if (!_hasDiscoveryLocation) {
           return const SizedBox.shrink();
         }
 
@@ -2351,7 +2332,7 @@ class HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
                         ),
                         const SizedBox(width: 8),
                         const Text(
-                          'المتاجر المميزة',
+                          'متاجر قريبة منك',
                           style: TextStyle(
                             fontSize: 20,
                             fontWeight: FontWeight.bold,
@@ -2361,7 +2342,7 @@ class HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
                     ),
                   ),
                   SizedBox(
-                    height: 100,
+                    height: 112,
                     child: ListView.builder(
                       scrollDirection: Axis.horizontal,
                       padding: const EdgeInsets.symmetric(horizontal: 12),
@@ -2383,10 +2364,13 @@ class HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
               return const SizedBox.shrink();
             }
 
-            final displayStores = storeProvider.featuredStores
-                .where((s) => s.address.trim().isNotEmpty)
-                .take(10)
-                .toList();
+            final stores = storeProvider.featuredStores.where(
+              (store) => store.isActive,
+            );
+            final displayStores = [
+              ...stores.where((store) => store.canAcceptOrders),
+              ...stores.where((store) => !store.canAcceptOrders),
+            ].take(10).toList();
 
             if (displayStores.isEmpty) {
               return const SizedBox.shrink();
@@ -2416,7 +2400,7 @@ class HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
                           ),
                           const SizedBox(width: 8),
                           const Text(
-                            'المتاجر المميزة',
+                            'متاجر قريبة منك',
                             style: TextStyle(
                               fontSize: 20,
                               fontWeight: FontWeight.bold,
@@ -2452,7 +2436,7 @@ class HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
                         ),
                       )
                     : SizedBox(
-                        height: 100,
+                        height: 112,
                         child: ListView.builder(
                           scrollDirection: Axis.horizontal,
                           padding: const EdgeInsets.symmetric(horizontal: 12),
@@ -2555,6 +2539,15 @@ class HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
             ),
+            Text(
+              store.canAcceptOrders ? 'يستقبل الطلبات' : 'لا يستقبل الآن',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 10,
+                color: colorScheme.onSurfaceVariant,
+              ),
+            ),
           ],
         ),
       ),
@@ -2587,8 +2580,8 @@ class HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
                       ),
                     ),
                     const SizedBox(width: 8),
-                    const Text(
-                      'الأكثر مبيعاً',
+                    Text(
+                      _isCityPreview ? 'منتجات قريبة منك' : 'متاح للطلب',
                       style: TextStyle(
                         fontSize: 20,
                         fontWeight: FontWeight.bold,
@@ -2617,6 +2610,11 @@ class HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
         }
 
         final displayProducts = productProvider.marketplaceProducts
+            .where(
+              (product) =>
+                  product.isAvailable &&
+                  _catalogStoreIds.contains(product.storeId),
+            )
             .take(6)
             .toList();
 
@@ -2644,8 +2642,8 @@ class HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
                     ),
                   ),
                   const SizedBox(width: 8),
-                  const Text(
-                    'الأكثر مبيعاً',
+                  Text(
+                    _isCityPreview ? 'منتجات قريبة منك' : 'متاح للطلب',
                     style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold),
                   ),
                 ],
@@ -2689,12 +2687,20 @@ class HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
     Navigator.push(
       context,
       MaterialPageRoute(
-        builder: (context) => ProductDetailScreen(product: product),
+        builder: (context) => ProductDetailScreen(
+          product: product,
+          allowedStoreIds: _catalogStoreIds.toList(growable: false),
+          requiresDeliveryAddress: _isCityPreview,
+        ),
       ),
     );
   }
 
   void _handleBuyProduct(ProductModel product) {
+    if (_isCityPreview || !_catalogStoreIds.contains(product.storeId)) {
+      _navigateToProductDetail(product);
+      return;
+    }
     CartHelper.addToCart(context, product);
   }
 
